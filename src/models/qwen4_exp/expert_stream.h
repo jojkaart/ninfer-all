@@ -93,9 +93,13 @@ public:
     // their last chunk's experts while the later layers of the span read theirs.
     // With `cpu` (a decode call, cpu_enabled()), missing experts held in the RAM tier may be left
     // to the CPU: they stay in RAM, and cpu_pairs() says how many pairs compute_cpu() must give.
+    // So that the layer never waits for those copies, the experts the CPU computes are also copied
+    // to device slots on a separate stream once compute_cpu() has read them (unless
+    // NINFER_EXPERT_PROMOTE=0); the layer's next prepare() switches its tables to them.
     void prepare(std::size_t layer, std::span<const std::int32_t> ids, bool release_others,
                  bool cpu = false);
-    // Whether prepare may leave experts to the CPU: a RAM tier and NINFER_EXPERT_CPU_SHARE > 0.
+    // Whether prepare may leave experts to the CPU: a RAM tier and NINFER_EXPERT_CPU_SHARE > 0 or
+    // auto (the split that the measured CPU and copy speeds give).
     [[nodiscard]] bool cpu_enabled() const noexcept;
     // After prepare: the pairs left to the CPU (0: none), and the call's routes with those -1,
     // which the device's routes must become before the experts' kernels run.

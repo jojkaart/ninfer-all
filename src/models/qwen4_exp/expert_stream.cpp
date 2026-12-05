@@ -321,6 +321,12 @@ struct ExpertStream::Impl {
     // Damped running estimates: one outlier moves them little.
     bool cpu_auto = false;
     double cpu_seconds_per_expert = 0.0;
+    std::chrono::microseconds cpu_spin{0};
+    // A layer whose promotion copies wait for compute_cpu (see prepare), and its stream.
+    std::optional<std::pair<std::size_t, cudaStream_t>> promotion_due;
+    // Profile of compute_cpu: summed seconds of each phase, calls and experts.
+    double cpu_phase[5] = {0, 0, 0, 0, 0};
+    std::uint64_t cpu_calls = 0, cpu_call_experts = 0, cpu_calls_by_size[5] = {0, 0, 0, 0, 0};
     double copy_seconds_per_byte  = 0.0;
     // Promotion (NINFER_EXPERT_PROMOTE, default on with a CPU share): an expert the CPU computes
     // also moves into a device slot, but on a copy stream the layer does not wait for. The
@@ -473,8 +479,19 @@ struct ExpertStream::Impl {
             if (const char* value = std::getenv("NINFER_EXPERT_CPU_THREADS")) {
                 threads = static_cast<std::uint32_t>(std::max(1, std::atoi(value)));
             }
-            cpu_pool    = std::make_unique<CpuSpinPool>(threads, false);
+            // A sleeping worker takes tens of microseconds to wake, twice per call;
+            // NINFER_EXPERT_CPU_SPIN_US keeps the workers spinning that long after each call. On an
+            // i7-8700K that made calls ~30 us faster but decode no faster, with three cores busy
+            // throughout, so it is off by default. NINFER_EXPERT_CPU_PIN=1 pins the workers to
+            // physical cores (no measurable effect there).
+            const char* pin_env  = std::getenv("NINFER_EXPERT_CPU_PIN");
+            const char* spin_env = std::getenv("NINFER_EXPERT_CPU_SPIN_US");
+            cpu_spin   = std::chrono::microseconds(spin_env ? std::max(0, std::atoi(spin_env)) : 0);
+            cpu_pool    = std::make_unique<CpuSpinPool>(threads, pin_env && std::atoi(pin_env) == 1);
             cpu_backend = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
+            std::fprintf(stderr, "[expert-stream] cpu threads %u backend %d pin %d spin %lld us\n", threads,
+                         int(cpu_backend), pin_env ? std::atoi(pin_env) : 0,
+                         static_cast<long long>(cpu_spin.count()));
             // A decode call's routes: up to 8 tokens of up to 16 experts each.
             cpu_pair_capacity = 128;
             cpu_routes        = std::make_unique<PinnedHostBuffer>(cpu_pair_capacity * sizeof(std::int32_t));
@@ -818,6 +835,7 @@ struct ExpertStream::Impl {
             RankBinding bind(device, rank);
             cudaStreamSynchronize(copy_streams[rank]);
         }
+        promotion_due.reset();
         for (Promotion& promotion : promotions) {
             promotion.items.clear();
             promotion.bytes = 0;
@@ -1461,6 +1479,15 @@ struct ExpertStream::Impl {
                 << " experts " << stats.cpu_experts << " pairs " << stats.cpu_pairs << " promoted "
                 << stats.promotions << " cpu_us_per_expert " << cpu_seconds_per_expert * 1e6
                 << " copy_us_per_2mb " << copy_seconds_per_byte * 2.0e6 * 1e6 << "\n";
+            if (cpu_calls > 0) {
+                const double c = double(cpu_calls);
+                out << "# cpu calls " << cpu_calls << " experts_per_call " << double(cpu_call_experts) / c
+                    << " us_per_call prep " << cpu_phase[0] / c * 1e6 << " gate_up " << cpu_phase[1] / c * 1e6
+                    << " middle " << cpu_phase[2] / c * 1e6 << " down " << cpu_phase[3] / c * 1e6
+                    << " calls_by_experts";
+                for (const auto n : cpu_calls_by_size) { out << ' ' << n; }
+                out << "\n";
+            }
             for (std::size_t p = 0; p < pools.size(); ++p) {
                 const Pool& pool = pools[p];
                 for (std::size_t c = 0; c < pool.classes.size(); ++c) {
@@ -1684,12 +1711,22 @@ struct ExpertStream::Impl {
         const int top        = cpu_route_count / std::max(tokens, 1);
         auto* products       = static_cast<float*>(cpu_products->data());
         auto* product_pairs  = static_cast<std::int32_t*>(cpu_product_pairs->data());
+        using clock = std::chrono::steady_clock;
         // The activations as the GPU's vector kernels quantize them, once for every token.
+        // In pieces of 8 groups on every thread: one thread took ~27 us for two tokens.
         cpu_shared.fit(tokens, hidden);
-        cpu_shared.prepare_bf16(gate_p.format, m, std::size_t(hidden), tokens);
+        cpu_shared.reset(gate_p.format, tokens);
         if (own_up) {
             cpu_shared_up.fit(tokens, hidden);
-            cpu_shared_up.prepare_bf16(up_p.format, m, std::size_t(hidden), tokens);
+            cpu_shared_up.reset(up_p.format, tokens);
+        }
+        {
+            const int groups = hidden / 32, pieces = (groups + 7) / 8, forms = own_up ? 2 : 1;
+            cpu_pool->run(std::size_t(tokens * pieces * forms), [&](std::size_t i) {
+                const int piece = int(i) % pieces, t = int(i) / pieces % tokens, form = int(i) / pieces / tokens;
+                (form == 0 ? cpu_shared : cpu_shared_up)
+                    .quantize_bf16(t, m + std::size_t(t) * hidden, 8 * piece, std::min(groups, 8 * piece + 8));
+            }, [] {}, false);
         }
         std::int32_t first = 0;
         for (CpuJob& job : cpu_jobs) {
@@ -1719,6 +1756,7 @@ struct ExpertStream::Impl {
             for (int j = 0; j < n; ++j) { product_pairs[first + j] = job.pairs[std::size_t(j)]; }
             first += n;
         }
+        const auto t_prep = clock::now();
         const auto matrix = [&](const CpuJob& job, int k) {
             const auto& p = layer.spec.cpu[std::size_t(k)];
             return ops::GgufCpuMatrix{p.format,
@@ -1747,6 +1785,7 @@ struct ExpertStream::Impl {
             ops::gguf_cpu_rows(matrix(job, task.k), x, task.begin, task.end,
                                (is_up ? job.up : job.gate).data(), std::size_t(width), cpu_backend);
         }, [] {}, false);
+        const auto t_gateup = clock::now();
         for (CpuJob& job : cpu_jobs) {
             for (std::size_t t = 0; t < job.pairs.size(); ++t) {
                 const std::size_t at = t * std::size_t(width);
@@ -1755,6 +1794,7 @@ struct ExpertStream::Impl {
                 job.middle.quantize_bf16(int(t), job.middle_bf16.data() + at, 0, width / 32);
             }
         }
+        const auto t_middle = clock::now();
         tasks.clear();
         for (std::uint32_t j = 0; j < cpu_jobs.size(); ++j) {
             for (int r = 0; r < hidden; r += kRows) { tasks.push_back({j, 2, r, std::min(hidden, r + kRows)}); }
@@ -1767,6 +1807,17 @@ struct ExpertStream::Impl {
                                std::size_t(hidden), cpu_backend);
         }, [] {}, false);
         *static_cast<std::int32_t*>(cpu_count->data()) = first;
+        {
+            const auto t_down = clock::now();
+            const auto sec = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+            cpu_phase[0] += sec(started, t_prep);
+            cpu_phase[1] += sec(t_prep, t_gateup);
+            cpu_phase[2] += sec(t_gateup, t_middle);
+            cpu_phase[3] += sec(t_middle, t_down);
+            ++cpu_calls;
+            cpu_call_experts += cpu_jobs.size();
+            ++cpu_calls_by_size[std::min<std::size_t>(cpu_jobs.size(), 5) - 1];
+        }
         smooth(cpu_seconds_per_expert,
                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() /
                    double(cpu_jobs.size()));
@@ -1781,7 +1832,16 @@ struct ExpertStream::Impl {
             tier.cold[entry.cls].insert({entry.score, job.entry});
         }
         cpu_jobs.clear();
+        if (cpu_spin.count() > 0) { cpu_pool->spin_for(cpu_spin); }
+        start_due_promotion();
         ram_check("cpu");
+    }
+
+    void start_due_promotion() {
+        if (!promotion_due) { return; }
+        const auto [index, stream] = *promotion_due;
+        promotion_due.reset();
+        start_promotion(index, stream);
     }
 
     // Loads the experts a routing profile ranks highest, coldest first, so the hottest end in the
@@ -1842,6 +1902,8 @@ struct ExpertStream::Impl {
 
     void prepare(std::size_t index, std::span<const std::int32_t> ids, bool release_others,
                  bool cpu) {
+        // A call that left no CPU products (compute_cpu not called) still starts its copies.
+        start_due_promotion();
         Layer& layer = layers.at(index);
         Pool& pool   = pools.at(layer.pool);
         ++call;
@@ -1990,7 +2052,9 @@ struct ExpertStream::Impl {
             throw;
         }
         flush(stream);
-        if (!promotions[index].items.empty()) { start_promotion(index, stream); }
+        // The copies start once the CPU has read these experts, which then come from the L3 cache
+        // instead of competing with the CPU for RAM bandwidth.
+        if (!promotions[index].items.empty()) { promotion_due = {index, stream}; }
         layer.dirty = false;
         auto* tables = static_cast<std::byte*>(layer.table_staging->data());
         for (int k = 0; k < 3; ++k) {

@@ -250,7 +250,9 @@ void CpuSpinPool::work(int cpu) {
             drain();
             continue;
         }
-        if (wake_line_.spinning.load(std::memory_order_relaxed)) {
+        if (wake_line_.spinning.load(std::memory_order_relaxed) ||
+            std::chrono::steady_clock::now().time_since_epoch().count() <
+                wake_line_.spin_until.load(std::memory_order_relaxed)) {
             spin_hint();
             continue;
         }

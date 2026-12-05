@@ -100,6 +100,13 @@ public:
     }
 
     void spin(bool on);
+    // Keeps the workers spinning until `duration` from now, then lets them sleep: a caller whose
+    // runs come a few hundred microseconds apart avoids a wake-up per run without keeping
+    // cores busy once its runs stop.
+    void spin_for(std::chrono::nanoseconds duration) noexcept {
+        wake_line_.spin_until.store((std::chrono::steady_clock::now() + duration).time_since_epoch().count(),
+                                    std::memory_order_relaxed);
+    }
 
     template <class Job>
     void run(std::size_t count, Job&& job) {
@@ -160,6 +167,7 @@ private:
     struct alignas(64) WakeLine {
         std::atomic<std::uint64_t> posted{0}; // the latest run's generation
         std::atomic<bool> spinning{false}, stop{false};
+        std::atomic<std::chrono::steady_clock::rep> spin_until{0}; // see spin_for()
     } wake_line_;
     // The run's job, read by every claim.
     struct alignas(64) JobLine {
