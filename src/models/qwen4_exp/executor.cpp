@@ -1243,6 +1243,7 @@ struct Executor::Impl {
     std::vector<DeviceBuffer> route_blocks; // by rank
     std::vector<void*> route_records;       // by expert layer
     std::unique_ptr<PinnedHostBuffer> route_host;
+    std::unique_ptr<PinnedHostBuffer> stream_input; // see allocate_expert_cache's disk branch
     std::uint32_t pending_routes = 0;
     bool pending_decode          = true; // they came from a decode step or verification
     // The text layers whose routes the record holds: all, or all but a K/V-only last layer.
@@ -3372,12 +3373,29 @@ struct Executor::Impl {
                                     plan->moe.down.table_p()},
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
                     .own_pool    = i >= text_experts()});
+                // CPU products of experts held in the RAM tier (ExpertStream::compute_cpu): plain
+                // GGUF experts without per-expert scales.
+                if (!plan->moe.latent && plan->moe.expert_scales.data == nullptr) {
+                    const ExpertTable* tables[3] = {&plan->moe.gate, &plan->moe.up, &plan->moe.down};
+                    for (int k = 0; k < 3; ++k) {
+                        stream_layers.back().cpu[std::size_t(k)] = ExpertCpuProjection{
+                            .format    = tables[k]->format,
+                            .row_bytes = tables[k]->row_bytes,
+                            .rows      = tables[k]->rows,
+                            .k = std::int32_t(k == 2 ? config.moe_intermediate_size : config.hidden_size)};
+                    }
+                }
             }
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, grows,
                 ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct});
             for (std::size_t r = 0; r < bytes.size(); ++r) {
                 memory.ranks[r].expert_cache_bytes += stream->pool_bytes(r);
+            }
+            if (stream->cpu_enabled()) {
+                // A decode call's layer input, which the CPU's products read.
+                stream_input = std::make_unique<PinnedHostBuffer>(
+                    std::size_t(config.hidden_size) * kVectorTokens * sizeof(std::uint16_t));
             }
             return;
         }
@@ -5307,15 +5325,33 @@ struct Executor::Impl {
             run_through_slots(plan, rank, t, index, ids, weights, with_shared)) {
             return;
         }
+        std::int32_t cpu_pairs = 0;
         if (stream) {
             // The routes reach the host before the layer's experts can be made resident.
             auto* host = static_cast<std::int32_t*>(route_host->data()) +
                          index * std::size_t(top) * options.prefill_chunk;
             CUDA_CHECK(cudaMemcpyAsync(host, ids.data, std::size_t(top) * t * 4,
                                        cudaMemcpyDeviceToHost, s));
+            // A decode call may leave experts held in the RAM tier to the CPU, which reads the
+            // layer input on the host.
+            const bool cpu = stream_input && !m.latent && t <= kVectorTokens &&
+                             mixed.dtype == DType::BF16 && mixed.is_contiguous() &&
+                             mixed.ne[0] == std::int64_t(config.hidden_size) &&
+                             ops::moe_experts_gguf_decode_supported(m.banks(), t);
+            if (cpu) {
+                CUDA_CHECK(cudaMemcpyAsync(stream_input->data(), mixed.data,
+                                           std::size_t(config.hidden_size) * t * sizeof(std::uint16_t),
+                                           cudaMemcpyDeviceToHost, s));
+            }
             CUDA_CHECK(ninfer::wait_for_stream(s));
             stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
-                            span_last);
+                            span_last, cpu);
+            cpu_pairs = stream->cpu_pairs();
+            if (cpu_pairs > 0) {
+                // The device's routes without the CPU's pairs.
+                CUDA_CHECK(cudaMemcpyAsync(ids.data, stream->cpu_ids(), std::size_t(top) * t * 4,
+                                           cudaMemcpyHostToDevice, s));
+            }
         }
         Tensor y(rank.y, DType::FP32, {h, t});
         auto scope = ws.scope();
@@ -5332,6 +5368,15 @@ struct Executor::Impl {
             // The shared expert on the side stream beside the routed pairs, as with staged misses.
             const auto state = ops::moe_experts_gguf_decode_begin(
                 mixed, ids, with_shared, m.banks(), ws, s, &rank.side, open);
+            if (cpu_pairs > 0) {
+                // The CPU's products while the GPU runs the resident pairs; the next layer's
+                // prepare, after its wait for the stream, is the first to overwrite them.
+                stream->compute_cpu(static_cast<const std::uint16_t*>(stream_input->data()), t);
+                ops::moe_experts_gguf_decode_finish(state, ids, nullptr, weights, m.banks(), nullptr,
+                                                    stream->products(), stream->product_pairs(),
+                                                    stream->product_count(), y, s);
+                return;
+            }
             ops::moe_experts_gguf_decode_finish(state, ids, nullptr, weights, m.banks(), nullptr,
                                                 nullptr, nullptr, nullptr, y, s);
             return;

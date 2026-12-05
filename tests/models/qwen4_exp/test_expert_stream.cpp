@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -53,10 +54,11 @@ int run(int devices, bool direct, bool mirror) {
     reads.direct      = direct ? ExpertDirect::On : ExpertDirect::Off;
     reads.host_window = direct;
     if (mirror) { reads.mirror = std::filesystem::temp_directory_path() / (stem + ".mirror"); }
-    // Three layers; layer 1's experts are smaller, as mixed block types are, and layer 2's wider,
-    // as the MTP block's can be. Each projection of each expert is a distinct random byte run at
-    // its own offset of one logical byte stream.
-    const std::int64_t sizes[3][3] = {{3000, 3000, 1500}, {1200, 2400, 900}, {6000, 6000, 3000}};
+    // Three layers; layer 1's gates and ups are smaller and its downs larger, as mixed block types
+    // are, in slots of the same size as layer 0's (pools of two slot sizes: run_classes), and layer
+    // 2's wider, as the MTP block's can be. Each projection of each expert is a distinct random
+    // byte run at its own offset of one logical byte stream.
+    const std::int64_t sizes[3][3] = {{3000, 3000, 1500}, {1200, 2400, 3700}, {6000, 6000, 3000}};
     // The experts start past the first MiB: a drive mirror serves the first file's reads.
     std::vector<std::uint8_t> file_bytes(std::size_t(1) << 20);
     std::vector<std::vector<std::uint64_t>> logical(9);
@@ -133,8 +135,8 @@ int run(int devices, bool direct, bool mirror) {
         return layers;
     };
     // Slots are sized for the widest projections and the zeros after the down: ten of 3072 + 3072
-    // + 1792 bytes for layers 0 and 1, four of 6144 + 6144 + 3328 for layer 2.
-    constexpr std::uint64_t kShared = 3072 + 3072 + 1792, kOwn = 6144 + 6144 + 3328;
+    // + 4096 bytes for layers 0 and 1, four of 6144 + 6144 + 3328 for layer 2.
+    constexpr std::uint64_t kShared = 3072 + 3072 + 4096, kOwn = 6144 + 6144 + 3328;
     // Owned so it closes its files before they are removed: Windows cannot delete an open file.
     const std::vector<std::uint64_t> budget = {10 * kShared + 4 * kOwn};
     auto owner =
@@ -238,16 +240,17 @@ int run(int devices, bool direct, bool mirror) {
         device.synchronize();
     }
     {
-        // A budget short of four own slots beside ten shared ones: one pool of the wider slots.
+        // A budget short of four own slots beside ten shared ones: one pool, whose two slot sizes
+        // (layers 0 and 1's, layer 2's) are cut as calls need them.
         ExpertStream narrow(device, paths, stream_layers(),
                             std::vector<std::uint64_t>{10 * kShared + 3 * kOwn}, false, reads);
-        require(narrow.stats().slots == (10 * kShared + 3 * kOwn) / kOwn,
-                "a short budget shares slots fitting the widest expert");
-        require(narrow.storage(0) == narrow.storage(2), "layer 2 shares the slots");
+        require(narrow.stats().slots == 0, "a pool of two slot sizes starts without slots");
+        require(narrow.storage(0) == narrow.storage(2), "layer 2 shares the pool");
         narrow.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3}, false);
         narrow.prepare(0, std::vector<std::int32_t>{3, 7}, false);
         narrow.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3}, false);
-        require(narrow.stats().hits == 4, "the shared slots hold both layers' experts");
+        require(narrow.stats().hits == 4 && narrow.stats().slots == 6,
+                "the pool holds both layers' experts in slots of their sizes");
         device.synchronize();
     }
     {
@@ -317,8 +320,8 @@ int run(int devices, bool direct, bool mirror) {
                 .own_pool    = layer == 2});
         }
         // Ten slots of layer 0's widest projections on the first device; on the second, ten of
-        // layer 1's (1280 + 2560 + 1280 bytes) and layer 2's four.
-        constexpr std::uint64_t kLayer1 = 1280 + 2560 + 1280;
+        // layer 1's (1280 + 2560 + 4096 bytes) and layer 2's four.
+        constexpr std::uint64_t kLayer1 = 1280 + 2560 + 4096;
         ExpertStream across(pair, paths, std::move(layers),
                             std::vector<std::uint64_t>{10 * kShared, 10 * kLayer1 + 4 * kOwn},
                             false, reads);
@@ -362,6 +365,232 @@ int run(int devices, bool direct, bool mirror) {
     return 0;
 }
 
+// Pools of two slot sizes: layers 0 and 1 store small experts (with downs of two sizes) and layer
+// 2 large ones, in one pool. Each size's slots come from the pool's free bytes as calls need them,
+// and once the bytes are taken one size takes room from the other: a call that finds no slot of
+// its size takes it, and so does a miss whose own victim is used much more than the other size's
+// coldest experts; experts nearest the line between the sizes move within the device into the
+// slots the evicted ones leave. Through churn that moves the line both ways, with the pool in one
+// block and in two (started at half, grown), every routed expert's table entry holds its bytes,
+// each down followed by zeros, including experts that moved since their layer's last call; a call
+// that needs more slots of its size than the pool can give is refused, and the stream serves on.
+int run_classes(bool direct, bool mirror, bool grows, const char* ram_mib = nullptr) {
+    // The RAM tier is read from the environment when the stream is made; its layout is verified
+    // after every change.
+    setenv("NINFER_RAM_CHECK", "1", 1);
+    if (ram_mib != nullptr) {
+        setenv("NINFER_EXPERT_RAM_MIB", ram_mib, 1);
+    } else {
+        unsetenv("NINFER_EXPERT_RAM_MIB");
+    }
+    DeviceContext device;
+    std::mt19937 random(4711u);
+    const std::string stem = "ninfer_expert_classes_" + std::to_string(std::random_device{}());
+    ExpertDiskReads reads;
+    reads.direct      = direct ? ExpertDirect::On : ExpertDirect::Off;
+    reads.host_window = direct;
+    if (mirror) { reads.mirror = std::filesystem::temp_directory_path() / (stem + ".mirror"); }
+    constexpr int kLayers          = 3;
+    const std::int64_t sizes[3][3] = {{1000, 1000, 1500}, {1200, 900, 700}, {3000, 3000, 3500}};
+    std::vector<std::uint8_t> file_bytes(std::size_t(1) << 20);
+    std::vector<std::vector<std::uint64_t>> logical(kLayers * 3);
+    for (int layer = 0; layer < kLayers; ++layer) {
+        for (int k = 0; k < 3; ++k) {
+            for (int e = 0; e < kExperts; ++e) {
+                const std::uint64_t offset = file_bytes.size() + 29;
+                file_bytes.resize(offset + sizes[layer][k]);
+                for (std::int64_t i = 0; i < sizes[layer][k]; ++i) {
+                    file_bytes[offset + i] = std::uint8_t(random());
+                }
+                logical[layer * 3 + k].push_back(offset);
+            }
+        }
+    }
+    const std::vector<std::filesystem::path> paths = {std::filesystem::temp_directory_path() /
+                                                      (stem + ".0.bin")};
+    {
+        std::ofstream out(paths[0], std::ios::binary);
+        out.write(reinterpret_cast<const char*>(file_bytes.data()),
+                  static_cast<std::streamsize>(file_bytes.size()));
+    }
+    if (mirror) {
+        std::filesystem::create_directories(reads.mirror);
+        std::filesystem::copy_file(paths[0], reads.mirror / paths[0].filename(),
+                                   std::filesystem::copy_options::overwrite_existing);
+    }
+    std::vector<std::vector<ExpertLocation>> locations(kLayers * 3);
+    for (int i = 0; i < kLayers * 3; ++i) {
+        for (const std::uint64_t offset : logical[i]) {
+            ExpertLocation location{.runs      = {},
+                                    .bytes     = std::uint64_t(sizes[i / 3][i % 3]),
+                                    .format    = QType::GGUF_Q8_0,
+                                    .row_bytes = 34,
+                                    .rows      = 1};
+            location.runs.at(0) = {0, offset, std::uint64_t(sizes[i / 3][i % 3])};
+            locations[i].push_back(location);
+        }
+    }
+    std::vector<DeviceBuffer> tables;
+    for (int i = 0; i < kLayers * 3; ++i) { tables.emplace_back(kExperts * sizeof(void*)); }
+    std::vector<ExpertStreamLayer> layers;
+    for (int layer = 0; layer < kLayers; ++layer) {
+        layers.push_back(ExpertStreamLayer{
+            .rank        = 0,
+            .stream      = device.stream,
+            .experts     = {locations[layer * 3], locations[layer * 3 + 1], locations[layer * 3 + 2]},
+            .tables      = {tables[layer * 3].p, tables[layer * 3 + 1].p, tables[layer * 3 + 2].p},
+            .widest_call = 6,
+            .own_pool    = false});
+    }
+    // Small slots: 1280 + 1024 + 1792 bytes; large: 3072 + 3072 + 3840, which size the pool's
+    // blocks: fourteen large slots' bytes in all.
+    constexpr std::uint64_t kSmall = 1280 + 1024 + 1792, kLarge = 3072 + 3072 + 3840;
+    const std::uint64_t budget = 14 * kLarge;
+    auto owner = std::make_unique<ExpertStream>(device, paths, std::move(layers),
+                                                std::vector<std::uint64_t>{budget}, grows, reads);
+    ExpertStream& stream = *owner;
+    require(stream.stats().slots == 0, "a pool of two slot sizes starts without slots");
+
+    const auto verify = [&](int layer, const std::vector<std::int32_t>& ids,
+                            const std::string& label) {
+        for (int k = 0; k < 3; ++k) {
+            std::vector<const void*> entries(kExperts);
+            tables[layer * 3 + k].copy_to_host(entries.data(), entries.size() * sizeof(void*));
+            for (const std::int32_t e : ids) {
+                const auto& location       = locations[layer * 3 + k][e];
+                const std::uint64_t offset = logical[layer * 3 + k][e];
+                const std::size_t tail     = k == 2 ? 256 : 0;
+                std::vector<std::uint8_t> got(location.bytes + tail);
+                require(entries[e] != nullptr, label + ": a routed expert has no slot");
+                require(cudaMemcpy(got.data(), entries[e], got.size(), cudaMemcpyDeviceToHost) ==
+                            cudaSuccess,
+                        label + ": a slot is not readable");
+                if (std::memcmp(got.data(), file_bytes.data() + offset, location.bytes) != 0) {
+                    std::size_t at = 0;
+                    while (got[at] == file_bytes[offset + at]) { ++at; }
+                    std::size_t wrong = 0;
+                    for (std::size_t b = 0; b < location.bytes; ++b) { wrong += got[b] != file_bytes[offset + b]; }
+                    std::size_t last = location.bytes - 1;
+                    while (got[last] == file_bytes[offset + last]) { --last; }
+                    // Where in the files do the wrong bytes come from?
+                    std::string source = "nowhere";
+                    for (std::size_t f = 0; f + 16 <= file_bytes.size(); ++f) {
+                        if (std::memcmp(got.data() + at, file_bytes.data() + f, 16) == 0) {
+                            source = "file offset " + std::to_string(f) + " (expected " + std::to_string(offset + at) + ")";
+                            for (int l = 0; l < kLayers * 3; ++l) {
+                                for (int x = 0; x < kExperts; ++x) {
+                                    if (f >= logical[l][x] && f < logical[l][x] + locations[l][x].bytes) {
+                                        source += " = layer " + std::to_string(l / 3) + " k " + std::to_string(l % 3) +
+                                                  " expert " + std::to_string(x) + " +" + std::to_string(f - logical[l][x]);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    const bool zeros = std::all_of(got.begin() + at, got.begin() + at + 16, [](std::uint8_t v) { return v == 0; });
+                    source += zeros ? " (zeros)" : "";
+                    source += "; last wrong byte " + std::to_string(last);
+                    // Whose bytes are these? Search every expert projection of the stream.
+                    std::string whose = source;
+                    for (int l = 0; l < kLayers * 3 && whose == "nowhere"; ++l) {
+                        for (int x = 0; x < kExperts; ++x) {
+                            const auto n = std::min<std::size_t>(16, locations[l][x].bytes);
+                            if (std::memcmp(got.data(), file_bytes.data() + logical[l][x], n) == 0) {
+                                whose = "layer " + std::to_string(l / 3) + " k " + std::to_string(l % 3) + " expert " + std::to_string(x);
+                                break;
+                            }
+                        }
+                    }
+                    require(false, label + ": a slot differs from the expert's bytes: layer " +
+                                       std::to_string(layer) + " expert " + std::to_string(e) +
+                                       " k " + std::to_string(k) + " first byte " + std::to_string(at) +
+                                       " of " + std::to_string(location.bytes) + ", " +
+                                       std::to_string(wrong) + " differ; it starts as " + whose +
+                                       "; ram hits " + std::to_string(stream.stats().ram_hits));
+                }
+                require(std::all_of(got.begin() + location.bytes, got.end(),
+                                    [](std::uint8_t b) { return b == 0; }),
+                        label + ": a down matrix is not followed by zeros");
+            }
+        }
+    };
+    const auto check = [&](int layer, const std::vector<std::int32_t>& ids, const std::string& label) {
+        stream.prepare(std::size_t(layer), ids, false);
+        device.synchronize();
+        verify(layer, ids, label);
+    };
+    // Experts drawn with a skew: most calls route to the first eight of a layer.
+    const auto draw = [&](int count) {
+        std::vector<std::int32_t> ids;
+        while (int(ids.size()) < count) {
+            const auto e = std::int32_t(random() % 4 == 0 ? random() % kExperts : random() % 8);
+            if (std::find(ids.begin(), ids.end(), e) == ids.end()) { ids.push_back(e); }
+        }
+        return ids;
+    };
+    // The small layers take every slot of the started pool.
+    for (int round = 0; round < 40; ++round) { check(round % 2, draw(6), "small " + std::to_string(round)); }
+    if (grows) {
+        const auto added = stream.grow(std::vector<std::uint64_t>{budget / 2});
+        require(added.size() == 1 && added[0] > 0, "growth adds a block");
+        for (int round = 0; round < 20; ++round) {
+            check(round % 2, draw(6), "small grown " + std::to_string(round));
+        }
+    }
+    // Every small expert once: more than the pool's bytes hold, so no free bytes remain.
+    for (int layer = 0; layer < 2; ++layer) {
+        for (int first = 0; first < kExperts; first += 6) {
+            std::vector<std::int32_t> ids;
+            for (int e = first; e < std::min(first + 6, kExperts); ++e) { ids.push_back(e); }
+            check(layer, ids, "every small expert");
+        }
+    }
+    const auto before_large = stream.stats();
+    // The large layer finds no slot of its size: it takes room from the small ones.
+    for (int round = 0; round < 40; ++round) { check(2, draw(6), "large " + std::to_string(round)); }
+    const auto after_large = stream.stats();
+    require(after_large.conversions > before_large.conversions,
+            "the large layer takes room from the small ones");
+    // All three, with the small layers' residents moved since their last calls.
+    for (int round = 0; round < 300; ++round) {
+        check(round % 3, draw(1 + int(random() % 6)), "mixed " + std::to_string(round));
+    }
+    // The small layers again: they take room back.
+    const auto before_small = stream.stats();
+    for (int round = 0; round < 60; ++round) {
+        std::vector<std::int32_t> ids;
+        for (int i = 0; i < 6; ++i) { ids.push_back(std::int32_t((round * 6 + i) % kExperts)); }
+        check(round % 2, ids, "small again " + std::to_string(round));
+    }
+    require(stream.stats().conversions > before_small.conversions,
+            "the small layers take room back");
+    require(stream.stats().relocations > 0, "experts nearest the line move instead of leaving");
+    if (ram_mib != nullptr) {
+        require(stream.stats().ram_hits > 0, "misses copy experts back from the RAM tier");
+        std::cout << "  RAM tier " << ram_mib << " MiB: hits " << stream.stats().ram_hits
+                  << ", line moves " << stream.stats().ram_conversions << '\n';
+    } else {
+        require(stream.stats().ram_hits == 0, "without a RAM tier every miss reads the files");
+    }
+    // More large experts than the pool can ever hold beside the small layers' minimum: refused.
+    bool refused = false;
+    try {
+        std::vector<std::int32_t> too_many;
+        for (int e = 0; e < kExperts; ++e) { too_many.push_back(e); }
+        stream.prepare(2, too_many, false);
+    } catch (const std::runtime_error&) { refused = true; }
+    require(refused, "a call that needs more slots of its size than the pool gives is refused");
+    for (int round = 0; round < 30; ++round) {
+        check(round % 3, draw(6), "after a refusal " + std::to_string(round));
+    }
+    (void)kSmall;
+    owner.reset();
+    for (const auto& path : paths) { std::filesystem::remove(path); }
+    if (mirror) { std::filesystem::remove_all(reads.mirror); }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -376,6 +605,19 @@ int main() {
                 run(devices, direct, mirror);
                 std::cout << "checked" << (direct ? " direct" : "") << (mirror ? " mirror" : "")
                           << '\n';
+                for (const bool grows : {false, true}) {
+                    run_classes(direct, mirror, grows);
+                    std::cout << "checked two slot sizes" << (direct ? " direct" : "")
+                              << (mirror ? " mirror" : "") << (grows ? " grown" : "") << '\n';
+                    // A RAM tier that holds every expert, and one so small that each size drops
+                    // its oldest: either way every routed expert reads as stored.
+                    for (const char* ram : {"1", "0.03"}) {
+                        run_classes(direct, mirror, grows, ram);
+                        std::cout << "checked two slot sizes, RAM tier " << ram << " MiB"
+                                  << (direct ? " direct" : "") << (mirror ? " mirror" : "")
+                                  << (grows ? " grown" : "") << '\n';
+                    }
+                }
             }
         }
         std::cout << "PASS qwen4_exp expert stream\n";
