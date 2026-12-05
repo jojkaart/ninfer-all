@@ -1365,6 +1365,8 @@ struct ExpertStream::Impl {
                 << " hits " << stats.ram_hits << " kept " << ram_kept << " dropped " << ram_dropped
                 << " skipped " << ram_skipped << " conversions " << ram_conversions
                 << " relocations " << ram_relocations << "\n";
+            out << "# cpu share " << cpu_share << " experts " << stats.cpu_experts << " pairs "
+                << stats.cpu_pairs << "\n";
             for (std::size_t p = 0; p < pools.size(); ++p) {
                 const Pool& pool = pools[p];
                 for (std::size_t c = 0; c < pool.classes.size(); ++c) {
