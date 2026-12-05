@@ -229,6 +229,9 @@ struct ExpertStream::Impl {
     struct Layer {
         ExpertStreamLayer spec;
         std::size_t pool = 0;
+        // Its experts, once loaded, are never evicted (NINFER_MTP_ALL_EXPERTS=1 on the MTP
+        // block's layer, the one marked own_pool).
+        bool locked = false;
         std::vector<std::int32_t> slot_of;
         // Each expert's decayed use count in log form, wherever the expert is: at layer call t the
         // count is exp(score + t * log_decay). Every count decays by the same factor per call, so
@@ -406,6 +409,10 @@ struct ExpertStream::Impl {
             for (Layer& layer : layers) {
                 layer.ram_cls = tier.classes == 2 && layer.ram_entry_bytes > split ? 1 : 0;
             }
+        }
+        if (const char* value = std::getenv("NINFER_MTP_ALL_EXPERTS");
+            value != nullptr && std::string_view(value) == "1") {
+            for (Layer& layer : layers) { layer.locked = layer.spec.own_pool; }
         }
         if (const char* value = std::getenv("NINFER_EXPERT_CPU_SHARE"); value != nullptr && ram) {
             cpu_share = std::clamp(std::atof(value), 0.0, 1.0);
@@ -1159,6 +1166,7 @@ struct ExpertStream::Impl {
             Slot& slot              = pool.slots[index];
             if (!slot.alive || slot.cls != c) { continue; }
             if (slot.call == call && slot.expert >= 0) { continue; }
+            if (slot.expert >= 0 && layers[std::size_t(slot.layer)].locked) { continue; }
             if (slot.referenced) {
                 slot.referenced = false;
                 continue;
@@ -1210,6 +1218,10 @@ struct ExpertStream::Impl {
                 sample.push_back(index);
             }
         }
+        const auto locked = [&](std::uint32_t index) {
+            const Slot& slot = pool.slots[index];
+            return slot.expert >= 0 && layers[std::size_t(slot.layer)].locked;
+        };
         const auto key = [&](std::uint32_t index) {
             const Slot& slot = pool.slots[index];
             return slot.expert < 0 ? -std::numeric_limits<double>::infinity()
@@ -1232,6 +1244,9 @@ struct ExpertStream::Impl {
                     candidates.push_back(index);
                 }
             }
+            // Locked experts never leave; those at the line move into the evicted slots.
+            std::erase_if(candidates, locked);
+            if (candidates.size() < r) { continue; }
             std::sort(candidates.begin(), candidates.end(),
                       [&](std::uint32_t x, std::uint32_t y) { return key(x) < key(y); });
             plan.evict.assign(candidates.begin(), candidates.begin() + std::ptrdiff_t(r));
