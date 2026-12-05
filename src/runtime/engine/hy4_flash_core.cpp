@@ -108,12 +108,14 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     if (speculative.backend != SpeculativeBackend::None) {
         throw std::invalid_argument("Hy4-Flash drafts by context lookup (--lookup-ngram)");
     }
-    const std::uint32_t lookup_drafts =
-        speculative.lookup_ngram == 0 ? 0
-        : speculative.draft_tokens != 0 ? speculative.draft_tokens
-                                        : SpeculativeOptions::kAutomaticDraftTokens;
-    if (lookup_drafts > 7) {
-        throw std::invalid_argument("Hy4-Flash verifies 1 to 7 drafts a round (--draft-tokens)");
+    // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
+    // seven drafts; three by default, as on the other families with experts in many layers whose
+    // wider default is unmeasured.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
+    if (speculative.draft_tokens != 0) {
+        throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; a context "
+                                    "lookup's rounds take --lookup-draft-tokens");
     }
     if (speculative.draft_min_p.value_or(0.0F) != 0 ||
         speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_draft_tokens != 0 ||
@@ -640,8 +642,10 @@ struct Hy4FlashCore::Impl {
             host_mask  = std::make_unique<PinnedHostBuffer>(rows * width * mask_words() *
                                                             sizeof(std::uint32_t));
         }
+        // A prompt pass holds one logits column per request that ends its prompt there, and
+        // finish_prompt() finds a request's column by this, with structured output or without.
+        vocab_rows = static_cast<std::size_t>(instance.executor->logits(1).ne[0]);
         if (structured_output) {
-            vocab_rows      = static_cast<std::size_t>(instance.executor->logits(1).ne[0]);
             saved_logits    = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
             deferred_logits = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
             hold_logits     = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));

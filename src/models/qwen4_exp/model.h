@@ -183,8 +183,8 @@ struct TensorShare {
 };
 
 // The proposal head (the text component's `proposal`, --lm-head-draft): `rows` rows of the head,
-// those of the public tokens `token_ids` lists (the most frequent), which the MTP block's drafts
-// project through in place of the whole head.
+// those of the public tokens `token_ids` lists (the most frequent), which the MTP block's or the
+// DFlash2 drafter's drafts project through in place of the whole head.
 struct ProposalWeights {
     WeightId head, token_ids;
     std::uint32_t rows = 0;
@@ -216,6 +216,8 @@ struct DFlash2Weights {
     WeightId feature_projection, context_norm, final_norm;
     WeightId selector_projection, predecessor_codebook, successor_codebook;
     std::vector<DFlash2LayerWeights> layers;
+    // Present when the drafts take the proposal head (LoadOptions::proposal).
+    std::optional<ProposalWeights> proposal;
 };
 
 struct LoadOptions {
@@ -229,14 +231,22 @@ struct LoadOptions {
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // The token embedding in pinned host memory mapped into the device (--embedding-residency
+    // host): a step gathers its rows over the bus, and the table's device memory goes to the KV
+    // cache and the experts. One device: tensor parallelism keeps a replica on each.
+    bool host_embedding = false;
     // Loads the Vision tower the artifact carries (its `vision` component, the Qwen3.5 tower) onto
     // the first stage's device, beside the token embedding its output joins.
     bool vision = false;
+    // Keeps the Vision tower's weights in pinned host memory, each item's blocks streamed through
+    // a window of the first device's workspace (--vision-residency overlay); requires `vision`.
+    bool vision_overlay = false;
     // Loads the MTP block the artifact carries (its `mtp` component) onto the last stage's device,
     // beside the head it shares; its experts take the text layers' residency.
     bool mtp = false;
-    // The MTP block's drafts project through the artifact's proposal head (its text component's
-    // indexed `proposal`) instead of the whole head; requires `mtp`.
+    // The MTP block's or the DFlash2 drafter's drafts project through the artifact's proposal head
+    // (its text component's indexed `proposal`) instead of the whole head; requires `mtp` or
+    // `dflash2`.
     bool proposal = false;
     // Loads the DFlash2 drafter the artifact carries (its `dflash2` component) onto the device of
     // the head, which it reads, as it reads the token embedding.
@@ -338,6 +348,14 @@ public:
     [[nodiscard]] const std::optional<qwen3_5::VisionWeights>& vision_weights() const noexcept {
         return vision_weights_;
     }
+    // A streamed tower's groups in the pinned block (LoadOptions::vision_overlay).
+    [[nodiscard]] const std::optional<qwen3_5::VisionOverlayLayout>&
+    vision_overlay() const noexcept {
+        return vision_overlay_;
+    }
+    [[nodiscard]] std::span<const std::byte> pinned_weights() const noexcept {
+        return backing_.pinned_block();
+    }
 
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
@@ -363,6 +381,7 @@ private:
     qwen3_5::AuxiliaryReplicas replicas_;
     std::optional<qwen3_5::VisionConfig> vision_config_;
     std::optional<qwen3_5::VisionWeights> vision_weights_;
+    std::optional<qwen3_5::VisionOverlayLayout> vision_overlay_;
     std::optional<MtpConfig> mtp_config_;
     std::optional<MtpWeights> mtp_weights_;
     std::optional<DFlash2Config> dflash2_config_;

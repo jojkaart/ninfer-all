@@ -1158,6 +1158,9 @@ struct Executor::Impl {
     std::optional<DFlash2Operands> dflash2_operands;
     MaskedDrafter drafter;
     Projection dflash2_head;
+    // The rows of the head DFlash2's drafts take and, for the proposal head, the token of each.
+    std::int32_t dflash2_head_rows       = 0;
+    const std::int32_t* dflash2_head_ids = nullptr;
     DeviceBuffer dspine_table;
     std::vector<std::int32_t> tap_of;
     // Whether the drafter's features are the next visit's attention read of a tapped layer's
@@ -1351,6 +1354,8 @@ struct Executor::Impl {
     static constexpr std::uint64_t kLoneSpanShare  = 24;
     std::uint32_t span_chunks = kSpanChunks;
     std::uint32_t span_tokens = 0;
+    // The widest chunk a span runs in an expert call of its own (widest_lone_chunk).
+    std::int32_t lone_tokens = ops::kGgufMoeSplitTokens;
     DeviceBuffer span_stack, span_positions, span_rope, span_rows;
     // With the Vision tower: a media prompt's three-axis positions, [3, chunk] per chunk.
     DeviceBuffer span_mrope;
@@ -1368,7 +1373,7 @@ struct Executor::Impl {
     // call's workspace takes at most 1 / kGroupShare of the memory free when the executor starts,
     // else kSpanChunks, else kGroupTokens' worth (planned_group_chunks). span_group is the chunks a
     // group takes, 1 when groups are off. The workspace that only these calls reach (rank 0's from
-    // group_workspace_from on) is a cache slot between prompts, as the span's stack is.
+    // workspace_lend_from on) is a cache slot between prompts, as the span's stack is.
     static constexpr std::uint32_t kGroupTokens = 6144;
     static constexpr std::size_t kGroupShare    = 4;
     // Device experts: the memory a span leaves free at least (allocate_device_span), and the
@@ -1377,7 +1382,10 @@ struct Executor::Impl {
     std::unique_ptr<DeviceArena> group_arena;
     std::uint32_t span_group = 1;
     std::size_t start_free_bytes                = 0;
-    std::size_t group_workspace_from            = 0;
+    // Rank 0's workspace from here on: what only a span group's wide expert call or a streamed
+    // Vision item's window reaches (workspace_bytes without `lent`), lent to the expert cache
+    // between prompts; 0 when the workspace has no such tail.
+    std::size_t workspace_lend_from             = 0;
     DeviceBuffer span_ids, span_weights, span_shared, span_y;
     // A span's expert call that a wider call of the same layer follows: the pool keeps that
     // layer's experts.
@@ -1390,11 +1398,18 @@ struct Executor::Impl {
 
     // Vision (a model loaded with its tower), on rank 0 beside the token embedding: the encoder's
     // workspace, whose handoff region receives one item at a time, and the merged embeddings of
-    // the media of the prompt a sequence prefills, item after item.
+    // a round of the media of the prompt a sequence prefills, item after item. A streamed tower
+    // (--vision-residency overlay, the model's vision_overlay()) stays in pinned host memory: each
+    // item's blocks pass through a window at the start of rank 0's workspace, which vision_window
+    // sizes for the largest item (vision_plan) and whose tail the expert cache borrows between
+    // prompts (workspace_lend_from).
     std::optional<qwen3_5::execution::VisionParameters> vision_parameters;
     std::unique_ptr<qwen3_5::execution::VisionContext> vision_context;
     qwen3_5::execution::VisionWorkspacePlan vision_plan;
+    std::size_t vision_window = 0;
     DeviceBuffer vision_backing, vision_embeddings;
+
+    [[nodiscard]] bool has_vision() const noexcept { return vision_parameters.has_value(); }
 
     Impl(const Model& m, DeviceContext& d, ExecutorOptions o)
         : model(m), device(d), options(std::move(o)), config(m.config()),
@@ -1421,6 +1436,9 @@ struct Executor::Impl {
         if (masked && options.draft_tokens == 0) {
             throw std::invalid_argument("qwen4_exp: the masked drafter needs draft_tokens");
         }
+        if (options.lookup_tokens != 0 && options.draft_tokens == 0) {
+            throw std::invalid_argument("qwen4_exp: a context lookup drafts beside a drafter");
+        }
         if (options.draft_tokens > 0) {
             if (options.dflash2 && !model.dflash2_weights()) {
                 throw std::invalid_argument("qwen4_exp: DFlash2 drafts need a model loaded with "
@@ -1434,7 +1452,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp: drafts need a model loaded with its MTP "
                                             "block");
             }
-            if (options.draft_tokens > 15) {
+            if (options.draft_tokens > 15 || options.lookup_tokens > 15) {
                 throw std::invalid_argument("qwen4_exp: a speculative round drafts 1 to 15 tokens");
             }
             if (options.dspine &&
@@ -1447,7 +1465,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp: the masked drafter runs on one device or "
                                             "under tensor parallelism, not over pipeline stages");
             }
-            verify_width = options.draft_tokens + 1;
+            verify_width = std::max(options.draft_tokens, options.lookup_tokens) + 1;
             if (verify_width * speculative_rows() > options.prefill_chunk) {
                 throw std::invalid_argument(
                     "qwen4_exp: the prefill chunk must hold a verification of every speculative "
@@ -1461,17 +1479,7 @@ struct Executor::Impl {
         pooled_slots   = options.max_context / config.indexer_compress_ratio + 1;
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
-        if (options.kv_resident != 0) {
-            // A decode, verification or MTP call reads at most this many queries' blocks at once.
-            const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
-            const std::uint32_t slots = std::max<std::uint32_t>(
-                (options.kv_resident + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
-                std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))));
-            if (std::uint64_t(slots) * ops::kKvStreamPageTokens < options.max_context) {
-                stream_slots = slots;
-                stream_width = width;
-            }
-        }
+        if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
         if (model.tensor_parallel() && stream_slots != 0) {
             throw std::invalid_argument("qwen4_exp: tensor parallelism keeps every KV position on "
                                         "the devices (no --kv-resident)");
@@ -1479,6 +1487,7 @@ struct Executor::Impl {
         memory.ranks.resize(device.size());
         plan_span_chunks();
         plan_weights();
+        lone_tokens = widest_lone_chunk();
         if (verify_width > 0 && options.dflash2) {
             plan_dflash2();
         } else if (verify_width > 0 && options.dspine) {
@@ -1535,6 +1544,27 @@ struct Executor::Impl {
                 "and tensor-parallel devices would each route by their own cache)");
         }
         plan_segments();
+        if (options.kv_resident_when_short && options.kv_resident == 0 && device.size() == 1 &&
+            !model.tensor_parallel()) {
+            std::uint64_t whole = 0;
+            for (const LayerPlan& plan : layers) {
+                if (!plan.qsa) { continue; }
+                for (std::size_t i = 0; i < kv_planes().size(); ++i) {
+                    whole += kv_plane_bytes(i, kPagedKVPageSize, pages,
+                                            static_cast<std::uint64_t>(plan.qsa->kv_heads));
+                }
+            }
+            if (mtp) {
+                for (std::size_t i = 0; i < kv_planes().size(); ++i) {
+                    whole += kv_plane_bytes(i, kPagedKVPageSize, pages);
+                }
+            }
+            RankBinding bind(device, 0);
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (whole * options.sequences > free / 2) { stream_kv(kDefaultKvResidentPositions); }
+        }
+        plan_vision();
         allocate_ranks();
         allocate_loop();
         allocate_exchange();
@@ -1695,6 +1725,11 @@ struct Executor::Impl {
         }
     }
 
+    [[nodiscard]] ops::LoopDeltaScale loop_delta_scale() const noexcept {
+        return config.loop->delta_rms_match ? ops::LoopDeltaScale::RmsMatch
+                                            : ops::LoopDeltaScale::Raw;
+    }
+
     // Whether the adapter works on the stack before visit `plan` reads it, or after its experts.
     [[nodiscard]] static bool loop_enters(const LayerPlan& plan) noexcept {
         return plan.loop && (plan.loop->anchor || plan.loop->entry || plan.loop->mixer);
@@ -1724,7 +1759,7 @@ struct Executor::Impl {
                                   e.state_gate, e.mix_gate,
                                   config.loop->entry_rms_match ? ops::LoopEntryScale::RmsMatch
                                                                : ops::LoopEntryScale::ReferenceRms,
-                                  x, *rank.workspace, s);
+                                  loop_delta_scale(), x, *rank.workspace, s);
             if (!e.mixers.empty()) {
                 Tensor u(planes.u, DType::FP32, {e.mixer_rank, count});
                 Tensor stats = rank.workspace->alloc(DType::FP32, {streams * count});
@@ -1734,7 +1769,8 @@ struct Executor::Impl {
         if (visit.mixer) {
             const VisitPlan::Mixer& m = *visit.mixer;
             const Tensor u(planes.u, DType::FP32, {m.u_rows, count});
-            ops::loop_stack_mix_apply(x, u, m.rank_offset, m.up, m.kappa, m.gamma, s);
+            ops::loop_stack_mix_apply(x, streams, u, m.rank_offset, m.up, m.kappa, m.gamma,
+                                      loop_delta_scale(), *rank.workspace, s);
         }
     }
 
@@ -2095,8 +2131,18 @@ struct Executor::Impl {
             layer.mlp_projection       = linear(lw.mlp_projection);
             p.layers.push_back(std::move(layer));
         }
-        dflash2_head = make_projection(
-            std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
+        if (w.proposal) {
+            // --lm-head-draft: the artifact's proposal head, its rows the tokens it lists.
+            dflash2_head_rows = static_cast<std::int32_t>(w.proposal->rows);
+            dflash2_head      = make_projection(
+                std::vector{model.input(w.proposal->head, "dflash2/final_hidden")});
+            dflash2_head_ids = static_cast<const std::int32_t*>(
+                direct(model, w.proposal->token_ids, {dflash2_head_rows}, DType::I32).data);
+        } else {
+            dflash2_head_rows = static_cast<std::int32_t>(config.vocab_size);
+            dflash2_head      = make_projection(
+                std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
+        }
         assign_taps(c.target_layer_ids);
         tap_reads        = c.dflash2->feature == qwen3_5::DFlash2Config::Feature::AttentionRead;
         dflash2_operands = std::move(p);
@@ -2347,10 +2393,12 @@ struct Executor::Impl {
         segments = std::move(pieces);
     }
 
-    // The workspace of `rank`'s calls; without `group`, of all but a span's wide expert calls.
-    [[nodiscard]] std::size_t workspace_bytes(std::size_t rank, bool group = true) const {
+    // The workspace of `rank`'s calls; without `lent`, of all but what runs while the expert cache
+    // has given back what it borrows (lent_workspace): a span's wide expert calls and a streamed
+    // Vision item's window.
+    [[nodiscard]] std::size_t workspace_bytes(std::size_t rank, bool lent = true) const {
         const std::int32_t t = static_cast<std::int32_t>(options.prefill_chunk);
-        const std::uint32_t chunks = group && rank == 0 ? planned_group_chunks() : 1;
+        const std::uint32_t chunks = lent && rank == 0 ? planned_group_chunks() : 1;
         std::size_t bytes    = ops::hyper_connection_read_workspace_bytes(
             static_cast<std::int32_t>(config.hc_count),
             static_cast<std::int32_t>(config.hidden_size),
@@ -2367,6 +2415,7 @@ struct Executor::Impl {
                            round_up(std::uint64_t(config.hidden_size) * t * 8));
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
+        if (lent && rank == 0) { bytes = std::max(bytes, vision_window); }
         std::vector<const LayerPlan*> planned;
         for (const auto& plan : layers) {
             if (plan.rank == rank) { planned.push_back(&plan); }
@@ -2512,7 +2561,8 @@ struct Executor::Impl {
             const auto masks = static_cast<std::int32_t>(options.draft_tokens * options.sequences);
             bytes = std::max(bytes, DFlash2Drafter::workspace_bytes(
                                         *dflash2_operands, *model.dflash2_config(),
-                                        config.hidden_size, config.vocab_size,
+                                        config.hidden_size,
+                                        static_cast<std::uint32_t>(dflash2_head_rows),
                                         static_cast<std::int32_t>(options.sequences),
                                         static_cast<std::int32_t>(verify_width),
                                         static_cast<std::int32_t>(planned_feature_columns()),
@@ -2547,6 +2597,12 @@ struct Executor::Impl {
                 bytes, ops::loop_stack_entry_workspace_bytes(
                            streams, static_cast<std::int32_t>(config.loop->entry_rank), 1, t) +
                            round_up(std::uint64_t(streams) * t * 4));
+        }
+        if (visit.mixer) {
+            bytes = std::max<std::size_t>(
+                bytes, ops::loop_stack_mix_apply_workspace_bytes(
+                           static_cast<std::int32_t>(config.hc_count * config.hidden_size), 1, t,
+                           loop_delta_scale()));
         }
         if (plan.own_shared()) {
             const SharedExpertPlan& p   = *plan.shared_expert;
@@ -2646,8 +2702,8 @@ struct Executor::Impl {
             }
             if (!contrasts()) { rank.lanes = nullptr; }
             rank.workspace = std::make_unique<DeviceArena>(workspace_bytes(r));
-            if (r == 0 && planned_group_chunks() > 1) {
-                group_workspace_from = round_up(workspace_bytes(r, false));
+            if (r == 0 && rank.workspace->capacity() > round_up(workspace_bytes(r, false))) {
+                workspace_lend_from = round_up(workspace_bytes(r, false));
             }
             std::vector<std::int32_t> identity(std::max<std::uint32_t>(pages, options.sequences));
             std::iota(identity.begin(), identity.end(), 0);
@@ -2703,7 +2759,9 @@ struct Executor::Impl {
         }
     }
 
-    void allocate_vision() {
+    // The tower's operands and the plan of its encode: the workspace of the largest item, resident
+    // beside the tower or, streamed, inside the window that rank 0's workspace starts with.
+    void plan_vision() {
         const auto& vision = model.vision_config();
         if (!vision) { return; }
         if (options.vision_max_merged_tokens == 0) {
@@ -2711,18 +2769,33 @@ struct Executor::Impl {
         }
         RankBinding bind(device, 0);
         vision_parameters.emplace(vision_parameters_of(*model.vision_weights()));
-        vision_plan = qwen3_5::execution::VisionContext::plan_workspace(
-            *vision, *vision_parameters, options.vision_max_merged_tokens, 1);
+        if (const auto& layout = model.vision_overlay()) {
+            vision_plan = qwen3_5::execution::plan_vision_window_workspace(
+                *vision, *vision_parameters, options.vision_max_merged_tokens);
+            vision_window = qwen3_5::execution::vision_window_bytes(*layout, vision_plan);
+        } else {
+            vision_plan = qwen3_5::execution::VisionContext::plan_workspace(
+                *vision, *vision_parameters, options.vision_max_merged_tokens, 1);
+        }
         if (vision_plan.output_hidden != static_cast<std::int32_t>(config.hidden_size)) {
             throw std::invalid_argument("qwen4_exp: the Vision merger's width differs from the "
                                         "text model's");
         }
-        vision_backing    = DeviceBuffer(vision_plan.capacity_bytes);
+    }
+
+    void allocate_vision() {
+        if (!has_vision()) { return; }
+        RankBinding bind(device, 0);
+        if (!model.vision_overlay()) {
+            vision_backing = DeviceBuffer(vision_plan.capacity_bytes);
+            vision_context = std::make_unique<qwen3_5::execution::VisionContext>(
+                device, *model.vision_config(), *vision_parameters, ranks[0].stream);
+            memory.ranks[0].workspace_bytes += vision_backing.bytes;
+        }
+        memory.vision_window_bytes = vision_window;
         vision_embeddings = DeviceBuffer(std::size_t(config.hidden_size) *
                                          options.vision_max_merged_tokens * 2);
-        vision_context    = std::make_unique<qwen3_5::execution::VisionContext>(
-            device, *vision, *vision_parameters, ranks[0].stream);
-        memory.ranks[0].workspace_bytes += vision_backing.bytes + vision_embeddings.bytes;
+        memory.ranks[0].workspace_bytes += vision_embeddings.bytes;
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
             RankBinding peer(device, r);
             rank_vision_embeddings.emplace_back(vision_embeddings.bytes);
@@ -2735,9 +2808,68 @@ struct Executor::Impl {
         return vision_parameters_for(model, w);
     }
 
-    std::size_t set_media(std::uint32_t s, std::span<const MediaItem> items,
-                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta) {
-        if (!vision_context) {
+    // One media item through the streamed tower into `into` (BF16 [hidden, merged] on rank 0):
+    // its blocks upload from the pinned host block into the window at the start of rank 0's
+    // workspace, two layer slots taking turns ahead of the encode. A window that reaches the
+    // workspace the expert cache borrows takes it back first, as a wide pass does. Returns the
+    // bytes of the tower it uploaded.
+    std::uint64_t encode_streamed(const MediaItem& item, void* into) {
+        const auto& control = *item.control;
+        const auto& vision  = *model.vision_config();
+        const auto& layout  = *model.vision_overlay();
+        const qwen3_5::execution::VisionWorkspacePlan plan =
+            qwen3_5::execution::plan_vision_window_workspace(
+                vision, *vision_parameters, static_cast<std::uint32_t>(control.merged_count));
+        const std::size_t bytes = qwen3_5::execution::vision_window_bytes(layout, plan);
+        if (bytes > vision_window) {
+            throw std::invalid_argument("qwen4_exp: a Vision item exceeds the overlay window budget");
+        }
+        DeviceArena& arena = *ranks[0].workspace;
+        if (pools_lent && workspace_lend_from > 0 && arena.used() + bytes > workspace_lend_from) {
+            settle_routes();
+            forget_prefetches();
+            place_pools(true);
+        }
+        const auto scope              = arena.scope();
+        const DeviceSpan window       = arena.alloc_bytes(bytes);
+        auto* const base              = static_cast<std::byte*>(window.data);
+        const std::size_t staging     = bytes - plan.capacity_bytes;
+        // The window's first uploads go out on the transfer stream at once: a pass still queued
+        // on the compute stream, another prompt's chunk among them, finishes with the workspace
+        // first. The uploads and the encode end before the window returns to the workspace, an
+        // exception's included; the weight stream's events go after them.
+        CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+        std::optional<qwen3_5::execution::VisionWeightStream> weights;
+        struct Drain {
+            cudaStream_t compute, transfer;
+            std::optional<qwen3_5::execution::VisionWeightStream>& weights;
+            ~Drain() {
+                (void)ninfer::wait_for_stream(compute);
+                (void)ninfer::wait_for_stream(transfer);
+                weights.reset();
+            }
+        } drain{ranks[0].stream, device.transfer_stream, weights};
+        weights.emplace(device, layout, model.pinned_weights(), base);
+        const qwen3_5::execution::VisionParameters operands =
+            weights->window_parameters(*vision_parameters);
+        weights->reset(ranks[0].stream);
+        const qwen3_5::execution::VisionContext context(device, vision, operands,
+                                                         ranks[0].stream);
+        const DeviceSpan backing{base + staging, plan.capacity_bytes};
+        Tensor output =
+            qwen3_5::execution::VisionContext::bind_output(backing, plan, control.merged_count);
+        context.encode(qwen3_5::execution::VisionItemView{item.patches, &control}, output, backing,
+                       plan, &*weights);
+        CUDA_CHECK(cudaMemcpyAsync(into, output.data, output.bytes(), cudaMemcpyDeviceToDevice,
+                                   ranks[0].stream));
+        CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+        CUDA_CHECK(ninfer::wait_for_stream(device.transfer_stream));
+        return weights->uploaded_bytes();
+    }
+
+    MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta) {
+        if (!has_vision()) {
             throw std::invalid_argument("the model was loaded without its Vision tower");
         }
         SequenceState& sequence = sequences.at(s);
@@ -2752,24 +2884,34 @@ struct Executor::Impl {
         RankBinding bind(device, 0);
         const DeviceSpan backing{vision_backing.p, vision_backing.bytes};
         const std::size_t h = config.hidden_size;
-        std::size_t column  = 0, encoded = 0;
+        std::size_t column  = 0;
+        MediaRound round{.ready = static_cast<std::uint32_t>(tokens)};
         for (const MediaItem& item : items) {
             const auto& control = *item.control;
             // An item wholly inside the prefix the sequence holds is in its state already.
             const auto& scatter = control.scatter_indices;
             if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) { continue; }
             if (column + control.merged_count > options.vision_max_merged_tokens) {
-                throw std::invalid_argument("the prompt's media exceed the Vision merged-token "
-                                            "limit (--vision-max-merged)");
+                if (round.encoded == 0) {
+                    throw std::invalid_argument("a media item exceeds the Vision merged-token "
+                                                "limit (--vision-max-merged)");
+                }
+                // A vision start precedes the item, past the items encoded, so the prompt
+                // prefills past them and the next round goes on from there.
+                round.ready = static_cast<std::uint32_t>(scatter.front()) - 1;
+                break;
             }
-            Tensor output = qwen3_5::execution::VisionContext::bind_output(backing, vision_plan,
-                                                                           control.merged_count);
-            vision_context->encode(qwen3_5::execution::VisionItemView{item.patches, &control},
-                                   output, backing, vision_plan);
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(vision_embeddings.p) +
-                                           column * h * 2,
-                                       output.data, output.bytes(), cudaMemcpyDeviceToDevice,
-                                       ranks[0].stream));
+            void* const into = static_cast<std::byte*>(vision_embeddings.p) + column * h * 2;
+            if (vision_context) {
+                Tensor output = qwen3_5::execution::VisionContext::bind_output(
+                    backing, vision_plan, control.merged_count);
+                vision_context->encode(qwen3_5::execution::VisionItemView{item.patches, &control},
+                                       output, backing, vision_plan);
+                CUDA_CHECK(cudaMemcpyAsync(into, output.data, output.bytes(),
+                                           cudaMemcpyDeviceToDevice, ranks[0].stream));
+            } else {
+                round.streamed_bytes += encode_streamed(item, into);
+            }
             for (std::size_t j = 0; j < control.scatter_indices.size(); ++j) {
                 const std::int32_t at = control.scatter_indices[j];
                 if (at < 0 || std::size_t(at) >= tokens) {
@@ -2778,7 +2920,7 @@ struct Executor::Impl {
                 columns[std::size_t(at)] = static_cast<std::int32_t>(column + j);
             }
             column += control.merged_count;
-            ++encoded;
+            ++round.encoded;
         }
         // A draft's first cell rotates at the last prompt token's position on one axis, which a
         // media token does not have: a prompt that ends in media does not draft with MTP.
@@ -2795,7 +2937,20 @@ struct Executor::Impl {
                                            column * h * 2, ranks[r].stream));
             CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
         }
-        return encoded;
+        return round;
+    }
+
+    // Streams the sparse-attention layers' KV (stream_slots) when `resident` positions' blocks,
+    // at least what one decode, verification or MTP call reads at once, stay below max_context.
+    void stream_kv(std::uint32_t resident) {
+        const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
+        const std::uint32_t slots = std::max<std::uint32_t>(
+            (resident + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
+            std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))));
+        if (std::uint64_t(slots) * ops::kKvStreamPageTokens < options.max_context) {
+            stream_slots = slots;
+            stream_width = width;
+        }
     }
 
     // The planes of the sparse-attention layers' KV storage, in LayerState::kv's order (K, V,
@@ -3086,7 +3241,7 @@ struct Executor::Impl {
         if (table && options.ngram_read.residency != NgramResidency::Ram) {
             draft_prefetch = std::make_unique<NgramDraftPrefetch>(
                 device.rank(head), *table, ngram, config.eos_token_id, config.vocab_size,
-                options.sequences, options.draft_tokens);
+                options.sequences, verify_width - 1);
             ngram_prefetch_tokens = DeviceBuffer(2 * std::uint64_t(options.sequences) *
                                                   verify_width * sizeof(std::int32_t));
         }
@@ -3203,7 +3358,9 @@ struct Executor::Impl {
             drafter = MaskedDrafter(std::make_unique<DFlash2Drafter>(
                 std::move(*dflash2_operands), *model.dflash2_config(), config.hidden_size,
                 config.vocab_size, domain, std::move(views), options.max_context,
-                head_projection));
+                DFlash2Head{.project = head_projection,
+                            .rows    = dflash2_head_rows,
+                            .ids     = dflash2_head_ids}));
             dflash2_operands.reset();
         }
         memory.ranks[head].state_bytes += ring_backing.bytes;
@@ -4328,8 +4485,19 @@ struct Executor::Impl {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const GdnPlanes p    = gdn_planes(g, rank, t);
-        project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}, {&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts,
-                        ws, s);
+        if (side_gate_inputs(g, t)) {
+            // a and b, one BF16 GEMV launch without workspace, on the side stream while q/k/v and
+            // z project on this one.
+            CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
+            CUDA_CHECK(cudaStreamWaitEvent(rank.side.stream, rank.side.fork));
+            project_columns({{&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts, ws, rank.side.stream);
+            CUDA_CHECK(cudaEventRecord(rank.side.join, rank.side.stream));
+            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}}, rank.mixed, parts, ws, s);
+            CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
+        } else {
+            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}, {&g.a, p.a}, {&g.b, p.b}}, rank.mixed,
+                            parts, ws, s);
+        }
         const auto nv        = g.value_heads;
         const ColumnRun span = covered(parts);
         const std::size_t at = std::size_t(nv) * std::size_t(span.column);
@@ -4379,6 +4547,16 @@ struct Executor::Impl {
         };
         ops::lowrank_gdn_gating(ga, gb, u, control(2), control(3), g.a_log, g.dt_bias, gate, beta,
                                 s);
+    }
+
+    // Whether a pass's gate inputs a and b project on the side stream: BF16 matrices of one piece
+    // each, which linear_together runs as one GEMV launch without workspace up to 16 columns.
+    static bool side_gate_inputs(const GdnPlan& g, std::int32_t t) {
+        const auto bf16 = [](const Projection& p) {
+            return p.pieces.size() == 1 && p.pieces.front().weight.weight.qtype == QType::BF16 &&
+                   p.k % 8 == 0;
+        };
+        return t <= kVectorTokens && bf16(g.a) && bf16(g.b);
     }
 
     // Whether a pass's plain gates (no loop update of q/k/v, z, a or b) are computed by each part's
@@ -6394,6 +6572,41 @@ struct Executor::Impl {
         return t <= kVectorTokens || std::uint32_t(t) <= prompt_miss_tokens;
     }
 
+    // Whether a span runs the experts of a chunk of `t` tokens in a call of its own (group_end):
+    // a chunk the staged misses take (narrow_chunk), or one of up to lone_tokens.
+    [[nodiscard]] bool lone_chunk(std::int32_t t) const {
+        return narrow_chunk(t) || t <= lone_tokens;
+    }
+
+    // The widest chunk whose rows' arithmetic depends on the width of its expert call, in every
+    // placement. ops::moe_experts_gguf and ops::moe_latent_gguf choose a call's kernels by its
+    // width up to ops::kGgufMoeSplitTokens tokens, and GGUF IQ1_M routed experts take the matrix
+    // kernel only once a call routes enough rows to each expert (gguf::iq1m_moe_matrix_pays): a
+    // chunk that narrow has its rows' arithmetic only in a call of its own width, as forward()
+    // runs it, while a wider chunk's rows take the kernels they take in a call of any width.
+    [[nodiscard]] std::int32_t widest_lone_chunk() const {
+        std::int32_t widest = ops::kGgufMoeSplitTokens;
+        if (!options.iq1m_matrix) { return widest; }
+        const std::int64_t per_token = config.num_experts_per_tok;
+        const std::int64_t experts   = config.num_experts;
+        const auto iq1m = [](const ExpertTable& table) { return table.format == QType::GGUF_IQ1_M; };
+        for (const LayerPlan& plan : layers) {
+            if (plan.dense || plan.moe.native || plan.moe.latent) { continue; }
+            for (const bool gate_up : {true, false}) {
+                const bool stored = gate_up ? iq1m(plan.moe.gate) || iq1m(plan.moe.up)
+                                            : iq1m(plan.moe.down);
+                if (!stored) { continue; }
+                std::int32_t t = widest;
+                while (t < std::int32_t(options.prefill_chunk) &&
+                       !ops::gguf::iq1m_moe_matrix_pays(gate_up, (t + 1) * per_token, experts)) {
+                    ++t;
+                }
+                widest = t;
+            }
+        }
+        return widest;
+    }
+
     // A graph replays after the work of the stream it is launched on, not after that of the other
     // ranks' streams, whose work in it hangs off that stream's fork: the inputs each other rank's
     // stream uploaded for the pass (ids, positions, RoPE positions, PLE rows) must be fenced in
@@ -6483,7 +6696,7 @@ struct Executor::Impl {
     }
 
     // Whether a span's expert groups run over device banks: any run of consecutive chunks wider
-    // than the decode form, up to the whole span, takes one expert call (group_end).
+    // than lone_tokens, up to the whole span, takes one expert call (group_end).
     [[nodiscard]] bool device_groups() const {
         return model.options().experts == ExpertResidency::Device;
     }
@@ -6547,7 +6760,7 @@ struct Executor::Impl {
         const std::uint64_t t = tokens;
         std::uint64_t bytes   = t * (std::uint64_t(config.hc_count) * config.hidden_size * 4 + 4 +
                                    4 + std::uint64_t(config.hidden_size) * 2 + config.hc_count * 4);
-        if (vision_context) { bytes += t * 3 * 4; }
+        if (has_vision()) { bytes += t * 3 * 4; }
         if (table) {
             bytes += t * config.ngram_heads() * options.ngram->layout.row_bytes;
         }
@@ -6569,7 +6782,7 @@ struct Executor::Impl {
         span_inject    = DeviceBuffer(std::size_t(tokens) * config.hc_count * 4);
         std::uint64_t bytes = span_stack.bytes + span_positions.bytes + span_rope.bytes +
                               span_mixed.bytes + span_inject.bytes;
-        if (vision_context) {
+        if (has_vision()) {
             span_mrope = DeviceBuffer(std::size_t(tokens) * 3 * 4);
             bytes += span_mrope.bytes;
         }
@@ -6610,14 +6823,16 @@ struct Executor::Impl {
 
     // The chunk after the expert group that starts at chunk `first` of a span. A group needs the
     // full pool and kPrefetchTokens or more, so that it runs from the layer's prefetched pool copy;
-    // a narrow chunk (narrow_chunk) runs alone, as forward() runs it.
+    // a chunk of up to lone_tokens, or one the staged misses take (lone_chunk), runs alone, as
+    // forward() runs it.
     [[nodiscard]] std::size_t group_end(std::span<const SpanChunk> chunks, std::size_t first) const {
-        if (narrow_chunk(chunks[first].count)) { return first + 1; }
+        if (lone_chunk(chunks[first].count)) { return first + 1; }
         if (device_groups()) {
-            // Over device banks every row's products and fixed-point sums are those of its chunk
-            // alone, so a group takes any run of wider chunks the span holds.
+            // Over device banks the rows of a chunk wider than lone_tokens have the products and
+            // fixed-point sums of the chunk alone in a call of any width, so a group takes any
+            // run of such chunks the span holds.
             std::size_t last = first + 1;
-            while (last < chunks.size() && !narrow_chunk(chunks[last].count)) { ++last; }
+            while (last < chunks.size() && !lone_chunk(chunks[last].count)) { ++last; }
             return last;
         }
         if (span_group == 1 || slot_pools.empty() || slot_pools[0].slots < config.num_experts) {
@@ -6625,7 +6840,7 @@ struct Executor::Impl {
         }
         std::size_t last = std::min<std::size_t>(chunks.size(), first + span_group);
         for (std::size_t j = first + 1; j < last; ++j) {
-            if (narrow_chunk(chunks[j].count)) {
+            if (lone_chunk(chunks[j].count)) {
                 last = j;
                 break;
             }
@@ -7614,11 +7829,11 @@ struct Executor::Impl {
             if (span_stack.p != nullptr) {
                 loans.push_back({.rank = 0, .base = span_stack.p, .bytes = span_stack.bytes});
             }
-            if (group_workspace_from > 0 && ranks[0].workspace->capacity() > group_workspace_from) {
+            if (workspace_lend_from > 0) {
                 loans.push_back({.rank  = 0,
                                  .base  = static_cast<std::byte*>(ranks[0].workspace->base()) +
-                                          group_workspace_from,
-                                 .bytes = ranks[0].workspace->capacity() - group_workspace_from});
+                                          workspace_lend_from,
+                                 .bytes = ranks[0].workspace->capacity() - workspace_lend_from});
             }
             if (!loans.empty()) {
                 lent_ranks.assign(device.size(), 0);
@@ -8325,7 +8540,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp draft: the sequence's drafter does not "
                                             "follow its tokens");
             }
-            if (sequence->position + verify_width > options.max_context) {
+            if (sequence->position + options.draft_tokens + 1 > options.max_context) {
                 throw std::invalid_argument("qwen4_exp draft: the round passes max_context");
             }
             if (anchors[j] < 0 || std::uint32_t(anchors[j]) >= config.vocab_size) {
@@ -9126,16 +9341,20 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     impl_->load_image(sequence, image, pages, page_bytes);
 }
 
-std::size_t Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,
-                                std::vector<std::int32_t> rope_positions,
-                                std::int32_t rope_delta) {
+MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,
+                               std::vector<std::int32_t> rope_positions,
+                               std::int32_t rope_delta) {
     return impl_->set_media(sequence, items, std::move(rope_positions), rope_delta);
 }
 
-bool Executor::vision() const noexcept { return impl_->vision_context != nullptr; }
+bool Executor::vision() const noexcept { return impl_->has_vision(); }
 
 std::uint32_t Executor::draft_tokens() const noexcept {
     return impl_->mtp || impl_->drafter ? impl_->options.draft_tokens : 0;
+}
+
+std::uint32_t Executor::verify_tokens() const noexcept {
+    return impl_->verify_width > 0 ? impl_->verify_width - 1 : 0;
 }
 
 bool Executor::can_draft(std::uint32_t sequence) const { return impl_->can_draft(sequence); }

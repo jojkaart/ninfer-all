@@ -83,9 +83,18 @@ struct ExecutorOptions {
     // what one decode or verification call reads), the ones the indexer selected most recently.
     // A prompt chunk reads one layer's KV from a staging copy on the device.
     std::uint32_t kv_resident = 0;
+    // With kv_resident 0 on one device: the layers stream as with kDefaultKvResidentPositions when
+    // every position's KV would take more than half the device memory free after the weights
+    // (--kv-resident auto with device experts), so a long context leaves room for the drafter
+    // and the workspace.
+    bool kv_resident_when_short = false;
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
+    // The most drafts a context lookup proposes a round (0..15, with draft_tokens): a
+    // verification checks up to the wider of the two, while the drafter's rounds keep
+    // draft_tokens.
+    std::uint32_t lookup_tokens = 0;
     // The drafts come from the DFlash2 drafter the model was loaded with (one masked block over
     // a context ring of the target's features) instead of the MTP block.
     bool dflash2 = false;
@@ -109,6 +118,15 @@ struct ExecutorOptions {
 struct MediaItem {
     std::span<const std::uint16_t> patches;
     const qwen3_5::VisionItemControl* control = nullptr;
+};
+
+// One round of a prompt's media (Executor::set_media): the items it encoded, the prompt position
+// up to which their embeddings let the prompt prefill, and with a streamed tower the bytes of its
+// blocks the items uploaded.
+struct MediaRound {
+    std::size_t encoded = 0;
+    std::uint32_t ready = 0;
+    std::uint64_t streamed_bytes = 0;
 };
 
 // One sequence's prompt tokens in a packed prompt span (Executor::forward_pieces).
@@ -147,6 +165,9 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes      = 0;
     std::uint64_t host_kv_bytes = 0;
     bool streamed_kv            = false;
+    // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
+    // workspace, in workspace_bytes, which one item's blocks and encode take.
+    std::uint64_t vision_window_bytes = 0;
     std::vector<Rank> ranks; // by device rank
 };
 
@@ -320,18 +341,24 @@ public:
     // Vision: encodes the media of the prompt the sequence prefills next from its position (a
     // prefix of the prompt it holds, or none), whose image and video tokens then take the items'
     // merged embeddings in place of the token embedding; items wholly inside that prefix are not
-    // encoded again, and the merged-token limit counts the others. `rope_positions` holds the
-    // prompt's three RoPE position axes, axis-major [3, tokens]; every later position rotates at
-    // its index plus `rope_delta`. The embeddings are kept until another sequence's media replace
-    // them, so the prompt must be prefilled before that. Returns the items encoded, once the tower
-    // has run.
-    std::size_t set_media(std::uint32_t sequence, std::span<const MediaItem> items,
-                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
+    // encoded again. One round encodes the next items in order as far as the merged-token limit
+    // holds them; `ready` is the prompt's end once no item is left, else the token before the
+    // first one left (its vision start, so that no pass or draft reads its embeddings), and the
+    // prompt prefills to `ready` before the next round encodes from there. `rope_positions` holds
+    // the prompt's three RoPE position axes, axis-major [3, tokens]; every later position rotates
+    // at its index plus `rope_delta`. The embeddings are kept until another round or sequence's
+    // media replace them, so the prompt must be prefilled to `ready` before that. Returns once the
+    // tower has run.
+    MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
     // executor with drafts.
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification checks: the wider of draft_tokens() and the options'
+    // lookup_tokens; 0 without drafts.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     // Whether the sequence's drafter follows its tokens (the MTP block's state, which a prompt
     // that ends in media breaks until the sequence is reset, or the DFlash2 context ring); a
     // sequence drafts only from a position past its first.
@@ -360,7 +387,7 @@ public:
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
                         std::span<const ops::SamplingConfig> configs = {},
                         std::span<const std::int32_t> lengths       = {});
-    // Runs 1..draft_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
+    // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
     // positions without committing them, and leaves the logits of every token in logits(), one
     // column per token, sequence after sequence. The sequences' positions and states stay where
     // they were until commit(). `widths` gives each sequence's token count; without it every

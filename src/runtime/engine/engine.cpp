@@ -81,17 +81,19 @@ EngineOptions with_family_context_cache(EngineOptions options) {
     return options;
 }
 
-// The host token embedding is a Qwen3.5 load placement; the other families bind their own tables.
-// The other families keep their tables on the device, which `auto` selects for them.
+// The host token embedding is a load placement of Qwen3.5 and of Flash-Next's family; the other
+// families bind their own tables on the device, which `auto` selects for them and for Flash-Next.
 EngineOptions with_family_embedding(EngineOptions options) {
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
         return options;
     }
+    const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
+        if (flash_next) { return options; }
         throw std::invalid_argument(
-            "--embedding-residency host applies to Qwen3_5ForCausalLM and "
-            "Qwen3_5MoeForCausalLM artifacts");
+            "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM "
+            "and Qwen3.8-Flash-Next's family");
     }
     options.embedding_residency = EmbeddingResidency::Device;
     return options;
@@ -256,6 +258,14 @@ EngineOptions with_family_speculation(EngineOptions options) {
         options.purpose != EnginePurpose::Generation) {
         return options;
     }
+    if (runtime::is_flint_artifact(options.artifact_path)) {
+        // Flint has no drafter: serving one request at a time it drafts by context lookup, which
+        // proposes only where the sequence repeats itself.
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        return options;
+    }
     if (runtime::is_inkling2_artifact(options.artifact_path)) {
         // Inkling 2 drafts with the DSpark drafter its artifact carries while it serves one request
         // at a time, on one device or over its expert parallelism, a lone round's width adapting
@@ -309,6 +319,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
     // --draft-min-p sets the floor.
     if (flash_next && !speculative.draft_min_p) {
         speculative.draft_min_p = SpeculativeOptions::kAutomaticDraftMinP;
+    }
+    // Qwen4-35B-A3B serving one request on one device also verifies a context lookup, up to
+    // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
+    // where the MTP block's chain stops at two drafts (three with host experts).
+    if (a3b && options.max_concurrency == 1 && options.devices.size() <= 1 &&
+        speculative.lookup_ngram == 0) {
+        speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
     return options;
 }

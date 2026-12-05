@@ -1024,8 +1024,10 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     return out;
 }
 
-// The artifact's indexed proposal head over the public tokens, for the MTP block's drafts.
-ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens) {
+// The artifact's indexed proposal head over the public tokens, for the drafts of the MTP block or
+// the DFlash2 drafter, whose final hidden (`input`) it reads.
+ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens,
+                              const std::string& input) {
     const auto& proposal = b.binder.reader().directory().component("text").proposal;
     if (!proposal) {
         throw artifact::ArtifactError("--lm-head-draft: the artifact stores no proposal head");
@@ -1037,8 +1039,7 @@ ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t pu
     }
     ProposalWeights out;
     out.rows      = static_cast<std::uint32_t>(proposal->rows);
-    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size},
-                                {"mtp/final_hidden"});
+    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size}, {input});
     out.token_ids = b.direct("proposal/token_ids", {proposal->rows}, QType::INT32);
     std::set<std::int32_t> unique;
     for (const auto id :
@@ -1154,6 +1155,7 @@ std::vector<WeightId> dflash2_parameters(const DFlash2Weights& d) {
                     l.context_value, l.query_norm, l.key_norm, l.output, l.gate, l.up, l.down,
                     l.attention_base, l.attention_projection, l.mlp_base, l.mlp_projection});
     }
+    if (d.proposal) { out.insert(out.end(), {d.proposal->head, d.proposal->token_ids}); }
     return out;
 }
 
@@ -1456,8 +1458,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         vision_config = qwen3_5::parse_vision_config(reader.directory());
     }
-    if (options.proposal && !options.mtp) {
-        throw std::invalid_argument("--lm-head-draft drafts with the MTP block (--spec mtp)");
+    if (options.proposal && !options.mtp && !options.dflash2) {
+        throw std::invalid_argument("--lm-head-draft drafts with the MTP block or the DFlash2 "
+                                    "drafter (--spec mtp|dflash2)");
     }
     std::optional<MtpConfig> mtp_config;
     if (options.mtp) {
@@ -1494,8 +1497,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     Bindings b(binder);
 
     TextWeights weights;
-    weights.token_embedding =
-        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size});
+    if (options.host_embedding && tensor_parallel) {
+        throw std::invalid_argument(family + ": --embedding-residency host runs on one device or "
+                                             "pipeline stages, not with --tensor-parallel");
+    }
+    weights.token_embedding = b.parameter(
+        "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
+        options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     std::vector<std::string> head_uses{"text/final_hidden"};
     if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
     if (tensor_parallel) {
@@ -1603,16 +1611,26 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (mtp_config) {
         mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
         if (options.proposal) {
-            mtp_weights->proposal = bind_proposal(b, config, resources.public_token_count);
+            mtp_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden");
         }
     }
     std::optional<DFlash2Weights> dflash2_weights;
-    if (dflash2_config) { dflash2_weights = bind_dflash2(b, config, *dflash2_config); }
-    // The tower stays on rank 0, with the token embedding its output joins.
+    if (dflash2_config) {
+        dflash2_weights = bind_dflash2(b, config, *dflash2_config);
+        if (options.proposal) {
+            dflash2_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, "dflash2/final_hidden");
+        }
+    }
+    // The tower stays on rank 0, with the token embedding its output joins, or in pinned host
+    // memory when streamed through an overlay window (--vision-residency overlay).
     std::optional<qwen3_5::VisionWeights> vision_weights;
     if (vision_config) {
+        const auto vision_residency =
+            options.vision_overlay ? artifact::Residency::Pinned : artifact::Residency::Device;
         vision_weights = qwen3_5::loading::bind_vision(b, *vision_config, config.hidden_size,
-                                                       artifact::Residency::Device);
+                                                       vision_residency);
     }
 
     // The stage split: what was asked, or the even split of the bytes each device would hold.
@@ -1696,6 +1714,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
          .device_shortage_hint =
              qwen3_5::loading::device_experts_hint(options.experts, !config.dense())});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
+    std::optional<qwen3_5::VisionOverlayLayout> vision_overlay;
+    if (vision_weights && options.vision_overlay) {
+        vision_overlay = qwen3_5::loading::vision_overlay_layout(*vision_weights, bound,
+                                                                 backing.pinned_block());
+    }
     LoadOptions settled = options;
     settle_host_experts(weights, mtp_weights, bound, settled, backing);
     auto model           = std::unique_ptr<Model>(
@@ -1705,6 +1728,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->replicas_       = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->vision_config_  = std::move(vision_config);
     model->vision_weights_ = std::move(vision_weights);
+    model->vision_overlay_ = std::move(vision_overlay);
     model->mtp_config_     = std::move(mtp_config);
     model->mtp_weights_    = std::move(mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);

@@ -185,8 +185,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + " sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
-    if (options.enable_vision && options.vision_residency != VisionResidency::Resident) {
-        throw std::invalid_argument(family + " runs its Vision tower resident on the device only");
+    if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
+        throw std::invalid_argument(family + " runs its Vision tower on the GPU "
+                                    "(--vision-residency resident|overlay)");
     }
     if (text.dense() && options.expert_residency != ExpertResidency::Device) {
         throw std::invalid_argument("dense Qwen4 has no routed experts: --expert-residency "
@@ -247,20 +248,36 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window or "
                                     "n-gram archive");
     }
-    // The MTP block's drafts project through the artifact's proposal head when it stores one
-    // (--lm-head-draft requires it), unless --full-draft-head asks for the whole head.
-    const bool stored_proposal = reader.directory().component("text").proposal.has_value();
-    if (speculative.proposal_head == ProposalHead::Optimized && (!mtp || !stored_proposal)) {
+    // The MTP block's drafts project through the artifact's proposal head when it stores one,
+    // unless --full-draft-head asks for the whole head; the DFlash2 drafter's with --lm-head-draft
+    // (on Qwen4-35B-A3B 2.5% slower on code, 1.7-2.4% faster on prose than the whole head), where
+    // its attachment gave it a Use of the head (scripts/pods/attach_dflash2.py).
+    const auto& directory      = reader.directory();
+    const bool head_drafts     = mtp || dflash2;
+    const bool stored_proposal = directory.component("text").proposal.has_value() &&
+                                 (!dflash2 || directory.uses.contains(
+                                                  {"proposal/head", "dflash2/final_hidden"}));
+    if (speculative.proposal_head == ProposalHead::Optimized &&
+        (!head_drafts || !stored_proposal)) {
         throw std::invalid_argument(
-            mtp ? "--lm-head-draft: the artifact stores no proposal head (convert it with "
-                  "--proposal)"
-                : family + " drafts through a proposal head with its MTP block only (--spec mtp)");
+            !head_drafts ? family + " drafts through a proposal head with its MTP block or DFlash2 "
+                                    "drafter only (--spec mtp|dflash2)"
+            : dflash2 && directory.component("text").proposal
+                ? "--lm-head-draft: the artifact's DFlash2 drafter has no Use of its proposal head "
+                  "(attach the drafter again with scripts/pods/attach_dflash2.py)"
+                : "--lm-head-draft: the artifact stores no proposal head (convert it with "
+                  "--proposal)");
     }
     const bool proposal =
-        mtp && stored_proposal && speculative.proposal_head != ProposalHead::Full;
+        stored_proposal && (mtp ? speculative.proposal_head != ProposalHead::Full
+                                : dflash2 && speculative.proposal_head == ProposalHead::Optimized);
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
+    // A lookup's rounds verify as many drafts as it proposes, up to a width of its own; the
+    // drafter's rounds keep --draft-tokens.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 15, SpeculativeOptions::kAutomaticLookupDraftTokens, family);
     if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !drafts) {
         throw std::invalid_argument("--adaptive-mtp requires --spec mtp, dflash2 or dspine");
     }
@@ -346,7 +363,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
-    load.vision       = options.enable_vision;
+    load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
+    load.vision            = options.enable_vision;
+    load.vision_overlay    = options.enable_vision &&
+                             options.vision_residency == VisionResidency::Overlay;
     load.mtp          = mtp;
     load.proposal     = proposal;
     load.dflash2      = dflash2;
@@ -398,6 +418,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.max_context     = options.max_context;
     executor.sequences       = options.max_concurrency;
     executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
+    executor.lookup_tokens   = lookup_drafts;
     executor.dflash2         = dflash2;
     executor.dspine          = dspine;
     executor.draft_min_p     = speculative.draft_min_p.value_or(0.0F);
@@ -428,9 +449,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;
-    // Host and disk experts trade device KV for expert slots by default.
+    // Host and disk experts trade device KV for expert slots by default; device experts stream it
+    // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
+    // positions with the MTP block, which keeping them resident does not fit).
     executor.kv_resident = options.kv_resident_positions.value_or(
         options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
+    executor.kv_resident_when_short =
+        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
@@ -517,6 +542,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);
+    if (model->vision_overlay()) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "%s: Vision tower in pinned host memory, streamed through a %.0f MiB window of the "
+            "first device's workspace (items up to %u merged tokens)",
+            family.c_str(), double(instance->executor->memory().vision_window_bytes) / 1048576.0,
+            static_cast<unsigned>(options.vision_max_merged_tokens));
+    }
     if (const auto& loop = model->config().loop) {
         std::string contrast;
         if (loop->looping() && loop->cd_omega != 0) {
@@ -592,6 +625,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                            dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
                            speculative.draft_tokens,
                            proposal ? ", through the proposal head" : "");
+        if (lookup_drafts != 0) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "%s: context lookup, %u-token match, up to %u drafts a round",
+                               family.c_str(), speculative.lookup_ngram, lookup_drafts);
+        }
         if (speculative.ngram_draft_tokens != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "%s drafts with its %s only; n-gram copy proposals "
@@ -670,6 +708,13 @@ struct Qwen4ExpCore::Request {
     PromptSummary prompt_summary;
     double prepare_seconds = 0.0;
     double vision_seconds  = 0.0; // the Vision tower's run over the prompt's media
+    // A streamed tower (--vision-residency overlay): the items it encoded and the bytes of its
+    // blocks they uploaded.
+    std::uint32_t streamed_items  = 0;
+    std::uint64_t streamed_bytes  = 0;
+    // Where the media the executor holds let the prompt prefill to; at it, the next round of
+    // media is encoded (Executor::set_media).
+    std::uint32_t media_ready = 0;
     ResolvedRequestOptions options;
     OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
     GenerationObservationOptions observation;
@@ -822,9 +867,15 @@ struct Qwen4ExpCore::Impl {
     bool holds_ready = false; // every slot's hold snapshot has its buffers
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const std::uint32_t lookup_drafts; // the most drafts a context lookup proposes a round
+    const std::uint32_t verify_drafts; // the most drafts a round verifies: the wider of the two
     // Under the automatic drafting with a CPU share of host experts' misses, the widest
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
     const std::uint32_t round_tokens;
+    // The verification columns a round of two to four DFlash2 requests with device experts keeps
+    // within otherwise (round_drafts): eight, the widest call of the GGUF decode kernels; 0 (MTP,
+    // host or disk experts) for no limit.
+    const std::uint32_t round_columns;
     const DiagnosticObserver diagnostics;
     // With --adaptive-mtp, the steps a round drafts and verifies: from one draft, since each draft
     // is a step of the MTP block of its own here, up to `drafts`.
@@ -913,7 +964,13 @@ struct Qwen4ExpCore::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(options.context_cache.enabled), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          lookup_drafts(i.executor->options().lookup_tokens),
+          verify_drafts(i.executor->verify_tokens()),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
+          round_columns(options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                                options.expert_residency == ExpertResidency::Device
+                            ? 8
+                            : 0),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -936,12 +993,14 @@ struct Qwen4ExpCore::Impl {
         RankBinding bind(device, i.executor->head_rank());
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
-        const std::size_t width = std::size_t(drafts) + 1;
+        const std::size_t width = std::size_t(verify_drafts) + 1;
+        // A prompt pass holds one logits column per request that ends its prompt there, and
+        // finish_prompt() finds a request's column by this, with structured output or without.
+        vocab_rows = static_cast<std::size_t>(i.executor->logits(1).ne[0]);
         if (structured_output) {
             token_mask = DeviceBuffer(rows * width * mask_words() * sizeof(std::uint32_t));
             host_mask  = std::make_unique<PinnedHostBuffer>(rows * width * mask_words() *
                                                             sizeof(std::uint32_t));
-            vocab_rows      = static_cast<std::size_t>(i.executor->logits(1).ne[0]);
             saved_logits    = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
             deferred_logits = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
             hold_logits     = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
@@ -978,12 +1037,12 @@ struct Qwen4ExpCore::Impl {
             workspace =
                 std::max(workspace, ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(
                                         static_cast<std::int32_t>(domain), 1,
-                                        static_cast<std::int32_t>(drafts), 1,
+                                        static_cast<std::int32_t>(verify_drafts), 1,
                                         static_cast<std::int32_t>(rows)));
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
-            spec_drafts   = plane(drafts);
+            spec_drafts   = plane(verify_drafts);
             spec_targets  = plane(width);
             spec_licensed = plane(width);
             spec_extents  = plane(1);
@@ -993,7 +1052,7 @@ struct Qwen4ExpCore::Impl {
             spec_anchors  = plane(1);
             spec_columns  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
-            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (drafts + width + 5) *
+            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (verify_drafts + width + 5) *
                                                                sizeof(std::int32_t));
         }
         sample_workspace                 = std::make_unique<WorkspaceArena>(workspace);
@@ -1721,11 +1780,11 @@ struct Qwen4ExpCore::Impl {
         if (drafts_for(r)) {
             r.speculative.backend      = SpeculativeBackend::Mtp;
             r.speculative.enabled      = true;
-            r.speculative.draft_window = drafts;
-            r.speculative.accepted_per_position.assign(drafts, 0);
+            r.speculative.draft_window = verify_drafts;
+            r.speculative.accepted_per_position.assign(verify_drafts, 0);
             if (mtp_controller) {
                 r.speculative.adaptive = true;
-                r.speculative.rounds_per_window.assign(drafts, 0);
+                r.speculative.rounds_per_window.assign(verify_drafts, 0);
                 r.mtp_signal.reset();
             }
         }
@@ -1871,6 +1930,11 @@ struct Qwen4ExpCore::Impl {
                     break;
                 }
             }
+        }
+        // A media prompt prefills no further than its encoded media reach.
+        if (!r.media.empty() && r.media_ready > r.prefilled) {
+            until = std::min(until, r.media_ready);
+            after = std::min(after, until);
         }
         const std::uint32_t chunk_tokens = executor.options().prefill_chunk;
         std::uint32_t step               = executor.prompt_step();
@@ -2125,6 +2189,12 @@ struct Qwen4ExpCore::Impl {
         if (drafts > 0) { result.speculative = r.speculative; }
         result.timings.prepare_seconds         = r.prepare_seconds;
         result.timings.vision_seconds          = r.vision_seconds;
+        // A streamed tower's items hold the first device while they encode, as an exclusive
+        // overlay window does; they borrow no text weights.
+        result.timings.overlay_windows           = r.streamed_items;
+        result.timings.overlay_exclusive_windows = r.streamed_items;
+        result.timings.overlay_window_seconds    = r.streamed_items > 0 ? r.vision_seconds : 0.0;
+        result.timings.overlay_staged_bytes      = r.streamed_bytes;
         result.timings.prefill_seconds = seconds(r.prefill_start, r.prefill_end) - r.vision_seconds;
         result.timings.decode_seconds          = seconds(r.prefill_end, r.last_token);
         result.timings.first_token_seconds = r.prepare_seconds + seconds(r.submitted, r.first_token);
@@ -2187,10 +2257,12 @@ struct Qwen4ExpCore::Impl {
             branch_step(request);
             return std::nullopt;
         }
-        if (!r.media.empty() && r.prefilled == r.reused) {
-            // The tower encodes the media past the prefix the prompt resumes from. Its embeddings
-            // stay until another prompt's media replace them; prompts with media prefill one at a
-            // time, so this one is done first.
+        if (!r.media.empty() && r.prefilled < prompt_n &&
+            (r.prefilled == r.reused || r.prefilled == r.media_ready)) {
+            // The tower encodes the media past the prefix the prompt resumes from, a round at a
+            // time as far as the executor's merged-token limit holds them. Their embeddings stay
+            // until another round or prompt's media replace them; prompts with media prefill one
+            // at a time, so this one is done first.
             const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             const auto& vision = *instance.model->vision_config();
             const auto control = models::qwen3_5::build_vision_control(
@@ -2201,9 +2273,13 @@ struct Qwen4ExpCore::Impl {
                                  .control = &control.items[i]});
             }
             const auto vision_start = Clock::now();
-            if (executor.set_media(r.slot, items, data.positions, data.rope_delta) > 0) {
-                r.vision_seconds = seconds(vision_start, Clock::now());
+            const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta);
+            if (round.encoded > 0) { r.vision_seconds += seconds(vision_start, Clock::now()); }
+            if (round.streamed_bytes > 0) {
+                r.streamed_items += static_cast<std::uint32_t>(round.encoded);
+                r.streamed_bytes += round.streamed_bytes;
             }
+            r.media_ready = round.ready;
         }
         const PromptStep step = prompt_step(r, cuts);
         if (opens_branches(r, step.tokens)) {
@@ -2966,16 +3042,24 @@ struct Qwen4ExpCore::Impl {
         return accepted;
     }
 
-    // The drafts each request of a round of `b` may verify: every draft, or with round_tokens as
+    // The drafts each request of a round of `b` may verify, of `widest` (the drafter's or a
+    // lookup's width): every draft, or with round_tokens as
     // many as keep the round's verification within it (with 64 tokens, seven each for eight
     // requests); 0 past that, where the requests decode without drafts. A wider verification
-    // copies every missing expert to the GPU, and its drafts cost more than they keep. More than
-    // kMaximumSpeculativeRows requests decode without drafts.
-    [[nodiscard]] std::uint32_t round_drafts(std::size_t b) const {
+    // copies every missing expert to the GPU, and its drafts cost more than they keep. Two to four
+    // DFlash2 requests with device experts keep their round within round_columns (three drafts each
+    // for two, one for three or four); five or more, for whom it leaves no draft, verify every
+    // draft, which decoded faster than none. With host experts that limit decoded slower. More
+    // than kMaximumSpeculativeRows requests decode without drafts.
+    [[nodiscard]] std::uint32_t round_drafts(std::size_t b, std::uint32_t widest) const {
         if (b > kMaximumSpeculativeRows) { return 0; }
-        if (round_tokens == 0 || b == 0) { return drafts; }
-        const auto width = round_tokens / static_cast<std::uint32_t>(b);
-        return width > 1 ? std::min(drafts, width - 1) : 0;
+        if (b == 0) { return widest; }
+        if (round_tokens != 0) {
+            const auto width = round_tokens / static_cast<std::uint32_t>(b);
+            return width > 1 ? std::min(widest, width - 1) : 0;
+        }
+        const auto width = b > 1 ? round_columns / static_cast<std::uint32_t>(b) : 0;
+        return width > 1 ? std::min(widest, width - 1) : widest;
     }
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, one token
@@ -3022,7 +3106,7 @@ struct Qwen4ExpCore::Impl {
                 (request->feed.size() == 1 ? batch : alone).push_back(request);
             }
         }
-        if (!speculative.empty() && round_drafts(speculative.size()) == 0) {
+        if (!speculative.empty() && round_drafts(speculative.size(), drafts) == 0) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             speculative.clear();
         }
@@ -3205,9 +3289,9 @@ struct Qwen4ExpCore::Impl {
         // every step for all of them, and verifying fewer drafts than ran wastes the rest. Under
         // the automatic drafting with a CPU share, round_drafts() bounds the steps.
         const bool adapts   = mtp_controller && b == 1;
-        std::uint32_t steps = std::min(
-            round_drafts(b), mtp_controller && b > 1 ? SpeculativeOptions::kAutomaticDraftTokens
-                                                     : drafts);
+        std::uint32_t steps =
+            std::min(round_drafts(b, drafts),
+                     mtp_controller && b > 1 ? SpeculativeOptions::kAutomaticDraftTokens : drafts);
         if (adapts) {
             std::vector<const runtime::MtpAdaptiveSignal*> signals;
             std::vector<std::uint32_t> available, room;
@@ -3228,24 +3312,29 @@ struct Qwen4ExpCore::Impl {
             steps = std::clamp<std::uint32_t>(
                 mtp_controller->select(signals, available, room, cohort), 1, drafts);
         }
-        std::vector<TokenId> all_drafts(b * drafts);
+        // Each row's drafts, at the stride of the widest round.
+        std::vector<TokenId> all_drafts(b * verify_drafts);
         std::vector<std::uint32_t> draft_extents(b, steps);
         // Context lookup (--lookup-ngram N): a row whose last N tokens, its anchor last, appeared
         // earlier in its sequence proposes what followed then, in place of the MTP block's guess,
         // which is weakest where the output repeats its input; verification keeps it exact. It
-        // proposes up to the round's width (with --adaptive-mtp, the steps the round drafts), since
-        // a wider verification also routes to more experts. The MTP block drafts the other rows
-        // only, and no row when all have a proposal.
+        // proposes up to its own width (--lookup-draft-tokens) within what a round of `b` keeps
+        // (round_drafts: a wider verification also routes to more experts) and the context leaves,
+        // whatever the drafter's rounds draft. The MTP block drafts the other rows only, and no
+        // row when all have a proposal.
         std::vector<char> looked_up(b, 0);
         std::size_t lookups = 0;
         std::uint32_t mtp_steps = 0;
         if (lookup_ngram != 0) {
+            const std::uint32_t lookup_steps = round_drafts(b, lookup_drafts);
             for (std::size_t j = 0; j < b; ++j) {
                 std::vector<TokenId>& ledger = slots[batch[j]->slot].fed;
+                const std::uint32_t room =
+                    std::min(lookup_steps, max_context - batch[j]->position - 1);
                 ledger.push_back(anchors[j]);
-                const std::uint32_t found =
-                    runtime::lookup_draft(ledger, lookup_ngram, steps, all_drafts.data() + j * drafts,
-                                          slots[batch[j]->slot].lookup_lag);
+                const std::uint32_t found = runtime::lookup_draft(
+                    ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
+                    slots[batch[j]->slot].lookup_lag);
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;
@@ -3275,7 +3364,7 @@ struct Qwen4ExpCore::Impl {
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
                 std::copy_n(mtp_drafts.begin() + std::ptrdiff_t(m * drafts), drafts,
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts));
+                            all_drafts.begin() + std::ptrdiff_t(j * verify_drafts));
                 draft_extents[j] = mtp_extents[m++];
             }
         }
@@ -3302,8 +3391,8 @@ struct Qwen4ExpCore::Impl {
         std::vector<TokenId> proposed;
         proposed.reserve(b * k);
         for (std::size_t j = 0; j < b; ++j) {
-            proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * drafts),
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts + k));
+            proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * verify_drafts),
+                            all_drafts.begin() + std::ptrdiff_t(j * verify_drafts + k));
         }
         // The rows are packed at their own widths, no row verifying columns it cannot take; a row
         // that gathers logprobs keeps every row at the round's width, the layout their gather reads.
