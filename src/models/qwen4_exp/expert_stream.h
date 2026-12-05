@@ -67,6 +67,7 @@ struct ExpertStreamStats {
     // Experts and pairs the CPU computed from the RAM tier instead of copying them to the device.
     std::uint64_t cpu_experts = 0;
     std::uint64_t cpu_pairs   = 0;
+    std::uint64_t promotions  = 0; // CPU experts copied into device slots in the background
     std::uint64_t preloaded = 0; // experts preload() loaded
 };
 

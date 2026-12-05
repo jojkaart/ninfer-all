@@ -145,6 +145,9 @@ struct Slot {
     // Bytes from the start of the down region that may be nonzero: past a smaller down, the tail
     // must be zeroed again. A slot cut from memory another slot used starts with the whole region.
     std::uint64_t down_written = 0;
+    // A promotion's copy into it runs on the copy stream (see Impl::Promotion): no table points
+    // at it yet, and it is neither evicted nor moved until its layer's next prepare().
+    bool pending = false;
 };
 
 // Slots of one size: the widest expert of the class's layers.
@@ -305,12 +308,38 @@ struct ExpertStream::Impl {
         std::vector<std::int32_t> pairs; // indices into the call's routes
         std::vector<int> tokens;
         bool every_token = false; // its tokens are 0..n-1: it reads the shared activations
+        bool promote     = false; // a slot is pending for it: its entry stays pinned after the call
         ops::GgufCpuActivation input, input_up, middle;
         std::vector<float> gate, up;
         std::vector<std::uint16_t> middle_bf16;
         std::int32_t first = 0; // its first product
     };
     std::vector<CpuJob> cpu_jobs;
+    // The CPU share's split (NINFER_EXPERT_CPU_SHARE=auto): a layer waits for the later of the
+    // CPU's experts and the copies of the rest, so the CPU takes the share g / (c + g) of the
+    // held misses, from the measured seconds per expert of the CPU (c) and of a copy (g).
+    // Damped running estimates: one outlier moves them little.
+    bool cpu_auto = false;
+    double cpu_seconds_per_expert = 0.0;
+    double copy_seconds_per_byte  = 0.0;
+    // Promotion (NINFER_EXPERT_PROMOTE, default on with a CPU share): an expert the CPU computes
+    // also moves into a device slot, but on a copy stream the layer does not wait for. The
+    // layer's next prepare() points its tables at the slot, behind the copies' end event; until
+    // then the slot is pending and the RAM entry stays pinned. The decision to compute on the CPU
+    // is thereby separate from the decision to make an expert resident.
+    struct Promotion {
+        struct Item {
+            std::int32_t expert = -1;
+            std::uint32_t slot = 0, entry = 0;
+        };
+        std::vector<Item> items;
+        std::uint64_t bytes = 0;
+        cudaEvent_t start = nullptr, end = nullptr;
+    };
+    bool promote = true;
+    std::vector<Promotion> promotions;       // by layer
+    std::vector<cudaStream_t> copy_streams;  // by rank, made on first use
+    std::vector<cudaEvent_t> compute_marks;  // by rank: where the copies wait on the compute stream
     std::size_t cpu_layer = 0;
     std::int32_t cpu_pair_count = 0, cpu_route_count = 0, cpu_pair_capacity = 0;
     std::unique_ptr<PinnedHostBuffer> cpu_routes, cpu_products, cpu_product_pairs, cpu_count;
@@ -419,8 +448,18 @@ struct ExpertStream::Impl {
             for (Layer& layer : layers) { layer.locked = layer.spec.own_pool; }
         }
         if (const char* value = std::getenv("NINFER_EXPERT_CPU_SHARE"); value != nullptr && ram) {
-            cpu_share = std::clamp(std::atof(value), 0.0, 1.0);
+            if (std::string_view(value) == "auto") {
+                cpu_auto  = true;
+                cpu_share = 1.0;
+            } else {
+                cpu_share = std::clamp(std::atof(value), 0.0, 1.0);
+            }
         }
+        if (const char* value = std::getenv("NINFER_EXPERT_PROMOTE");
+            value != nullptr && std::string_view(value) == "0") {
+            promote = false;
+        }
+        promotions.resize(this->layers.size());
         std::int32_t widest_hidden = 0;
         for (const Layer& layer : layers) {
             bool supported = layer.spec.cpu[0].rows > 0;
@@ -731,6 +770,20 @@ struct ExpertStream::Impl {
     }
 
     ~Impl() {
+        for (std::size_t rank = 0; rank < copy_streams.size(); ++rank) {
+            if (copy_streams[rank] == nullptr) { continue; }
+            RankBinding bind(device, rank);
+            cudaStreamSynchronize(copy_streams[rank]);
+            cudaStreamDestroy(copy_streams[rank]);
+            if (compute_marks[rank] != nullptr) { cudaEventDestroy(compute_marks[rank]); }
+        }
+        for (std::size_t l = 0; l < promotions.size(); ++l) {
+            Promotion& promotion = promotions[l];
+            if (promotion.start == nullptr) { continue; }
+            RankBinding bind(device, layers[l].spec.rank);
+            cudaEventDestroy(promotion.start);
+            cudaEventDestroy(promotion.end);
+        }
         for (std::size_t rank = 0; rank < half_done.size(); ++rank) {
             for (auto& event : half_done[rank]) {
                 if (event == nullptr) { continue; }
@@ -759,9 +812,20 @@ struct ExpertStream::Impl {
     // given, and the slots do not record which. Later calls read what they route to again. The
     // half being filled keeps its cursor, so no staged byte a queued copy still reads is reused.
     void forget_residents() {
+        // Promotion copies still read RAM entries and write slots that are about to be reused.
+        for (std::size_t rank = 0; rank < copy_streams.size(); ++rank) {
+            if (copy_streams[rank] == nullptr) { continue; }
+            RankBinding bind(device, rank);
+            cudaStreamSynchronize(copy_streams[rank]);
+        }
+        for (Promotion& promotion : promotions) {
+            promotion.items.clear();
+            promotion.bytes = 0;
+        }
         for (auto& pool : pools) {
             for (Slot& slot : pool.slots) {
                 if (!slot.alive) { continue; }
+                slot.pending    = false;
                 slot.layer      = -1;
                 slot.expert     = -1;
                 slot.call       = 0;
@@ -1170,6 +1234,7 @@ struct ExpertStream::Impl {
             Slot& slot              = pool.slots[index];
             if (!slot.alive || slot.cls != c) { continue; }
             if (slot.call == call && slot.expert >= 0) { continue; }
+            if (slot.pending) { continue; }
             if (slot.expert >= 0 && layers[std::size_t(slot.layer)].locked) { continue; }
             if (slot.referenced) {
                 slot.referenced = false;
@@ -1222,9 +1287,11 @@ struct ExpertStream::Impl {
                 sample.push_back(index);
             }
         }
+        // Locked experts, the current call's and pending slots never leave.
         const auto locked = [&](std::uint32_t index) {
             const Slot& slot = pool.slots[index];
-            return slot.expert >= 0 && layers[std::size_t(slot.layer)].locked;
+            return slot.pending ||
+                   (slot.expert >= 0 && (layers[std::size_t(slot.layer)].locked || slot.call == call));
         };
         const auto key = [&](std::uint32_t index) {
             const Slot& slot = pool.slots[index];
@@ -1242,6 +1309,11 @@ struct ExpertStream::Impl {
             Conversion plan;
             plan.arena = a;
             plan.line.assign(stack.end() - std::ptrdiff_t(r), stack.end());
+            // A pending slot's copy is in flight: it cannot move.
+            if (std::any_of(plan.line.begin(), plan.line.end(),
+                            [&](std::uint32_t index) { return pool.slots[index].pending; })) {
+                continue;
+            }
             std::vector<std::uint32_t> candidates = plan.line;
             for (const std::uint32_t index : sample) {
                 if (std::find(plan.line.begin(), plan.line.end(), index) == plan.line.end()) {
@@ -1385,8 +1457,10 @@ struct ExpertStream::Impl {
                 << " skipped " << ram_skipped << " conversions " << ram_conversions
                 << " relocations " << ram_relocations << "\n";
             out << "# preloaded " << stats.preloaded << "\n";
-            out << "# cpu share " << cpu_share << " experts " << stats.cpu_experts << " pairs "
-                << stats.cpu_pairs << "\n";
+            out << "# cpu share " << (cpu_auto ? std::string("auto") : std::to_string(cpu_share))
+                << " experts " << stats.cpu_experts << " pairs " << stats.cpu_pairs << " promoted "
+                << stats.promotions << " cpu_us_per_expert " << cpu_seconds_per_expert * 1e6
+                << " copy_us_per_2mb " << copy_seconds_per_byte * 2.0e6 * 1e6 << "\n";
             for (std::size_t p = 0; p < pools.size(); ++p) {
                 const Pool& pool = pools[p];
                 for (std::size_t c = 0; c < pool.classes.size(); ++c) {
@@ -1432,6 +1506,125 @@ struct ExpertStream::Impl {
         return pool.classes[c].count + static_cast<std::size_t>(bytes / pool.classes[c].bytes);
     }
 
+    // A damped running estimate: a sample counts 5%, and is first limited to a third to three
+    // times the estimate, so one outlier moves it little.
+    static void smooth(double& estimate, double sample) {
+        if (!(sample > 0.0) || !std::isfinite(sample)) { return; }
+        if (estimate <= 0.0) {
+            estimate = sample;
+            return;
+        }
+        estimate += 0.05 * (std::clamp(sample, estimate / 3.0, estimate * 3.0) - estimate);
+    }
+
+    // A pending slot for each of the call's CPU experts, taken like a miss's (so their victims'
+    // copies to the RAM tier run on the compute stream first). Stops when every slot of the size
+    // is the current call's.
+    void reserve_promotions(std::size_t index, Pool& pool) {
+        Layer& layer         = layers[index];
+        Promotion& promotion = promotions[index];
+        for (CpuJob& job : cpu_jobs) {
+            std::size_t s = 0;
+            try {
+                s = acquire(pool, layer.cls);
+            } catch (const std::runtime_error&) {
+                break;
+            }
+            Slot& slot = pool.slots[s];
+            if (slot.expert >= 0) {
+                ram_keep(slot.layer, slot.expert);
+                layers[std::size_t(slot.layer)].slot_of[std::size_t(slot.expert)] = -1;
+                ++evictions;
+            }
+            const auto& offset = pool.classes[slot.cls].offset;
+            zero_tail(slot, slot.base + offset[2], layer.spec.experts[2][job.expert].bytes);
+            slot.layer      = static_cast<std::int32_t>(index);
+            slot.expert     = job.expert;
+            slot.call       = call;
+            slot.referenced = true;
+            slot.released   = false;
+            slot.pending    = true;
+            promotion.items.push_back({job.expert, static_cast<std::uint32_t>(s), job.entry});
+            for (int k = 0; k < 3; ++k) { promotion.bytes += layer.spec.experts[k][job.expert].bytes; }
+            job.promote = true;
+        }
+    }
+
+    // Queues the promotion copies of layer `index` on its rank's copy stream, behind everything
+    // queued on the compute stream `stream` so far: the evicted experts' copies out of the slots
+    // and the kernels that read them.
+    void start_promotion(std::size_t index, cudaStream_t stream) {
+        Layer& layer         = layers[index];
+        Pool& pool           = pools[layer.pool];
+        Promotion& promotion = promotions[index];
+        const std::size_t rank = layer.spec.rank;
+        if (copy_streams.size() <= rank) {
+            copy_streams.resize(rank + 1, nullptr);
+            compute_marks.resize(rank + 1, nullptr);
+        }
+        if (copy_streams[rank] == nullptr) {
+            CUDA_CHECK(cudaStreamCreateWithFlags(&copy_streams[rank], cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&compute_marks[rank], cudaEventDisableTiming));
+        }
+        if (promotion.start == nullptr) {
+            CUDA_CHECK(cudaEventCreate(&promotion.start));
+            CUDA_CHECK(cudaEventCreate(&promotion.end));
+        }
+        const cudaStream_t copies = copy_streams[rank];
+        CUDA_CHECK(cudaEventRecord(compute_marks[rank], stream));
+        CUDA_CHECK(cudaStreamWaitEvent(copies, compute_marks[rank], 0));
+        CUDA_CHECK(cudaEventRecord(promotion.start, copies));
+        for (const auto& item : promotion.items) {
+            const Slot& slot     = pool.slots[item.slot];
+            const RamSlot& entry = tier.slots[item.entry];
+            const auto& offset   = pool.classes[slot.cls].offset;
+            for (int k = 0; k < 3; ++k) {
+                CUDA_CHECK(cudaMemcpyAsync(slot.base + offset[k], entry.base + layer.ram_offset[k],
+                                           static_cast<std::size_t>(layer.spec.experts[k][item.expert].bytes),
+                                           cudaMemcpyHostToDevice, copies));
+            }
+        }
+        CUDA_CHECK(cudaEventRecord(promotion.end, copies));
+    }
+
+    // Makes layer `index`'s promoted experts resident: the compute stream waits for their copies
+    // (long done, one pass later), the tables point at their slots, and their RAM entries become
+    // holes. The copies' duration, when already known, updates the copy rate.
+    void commit_promotion(std::size_t index) {
+        Promotion& promotion = promotions[index];
+        if (promotion.items.empty()) { return; }
+        Layer& layer = layers[index];
+        Pool& pool   = pools[layer.pool];
+        RankBinding bind(device, layer.spec.rank);
+        CUDA_CHECK(cudaStreamWaitEvent(layer.spec.stream, promotion.end, 0));
+        const cudaError_t done = cudaEventQuery(promotion.end);
+        if (done == cudaSuccess) {
+            float ms = 0.0F;
+            if (cudaEventElapsedTime(&ms, promotion.start, promotion.end) == cudaSuccess &&
+                promotion.bytes > 0) {
+                smooth(copy_seconds_per_byte, double(ms) / 1000.0 / double(promotion.bytes));
+            }
+        } else if (done == cudaErrorNotReady) {
+            (void)cudaGetLastError();
+        } else {
+            CUDA_CHECK(done);
+        }
+        for (const auto& item : promotion.items) {
+            Slot& slot         = pool.slots[item.slot];
+            const auto& offset = pool.classes[slot.cls].offset;
+            slot.pending       = false;
+            for (int k = 0; k < 3; ++k) { layer.mirror[k][std::size_t(item.expert)] = slot.base + offset[k]; }
+            layer.slot_of[std::size_t(item.expert)] = static_cast<std::int32_t>(item.slot);
+            tier.slots[item.entry].pinned            = false;
+            ram_hole(item.entry);
+            ++stats.promotions;
+        }
+        layer.dirty = true;
+        promotion.items.clear();
+        promotion.bytes = 0;
+        ram_check("promote");
+    }
+
     // Moves the coldest share of `missing`'s experts held in the RAM tier into cpu_jobs: they stay
     // pinned in RAM, and the routes the device reads drop their pairs.
     void leave_to_cpu(std::size_t index, std::span<const std::int32_t> ids,
@@ -1445,7 +1638,13 @@ struct ExpertStream::Impl {
         }
         if (held.empty()) { return; }
         std::sort(held.begin(), held.end());
-        const auto take = static_cast<std::size_t>(std::ceil(cpu_share * double(held.size()) - 1e-9));
+        auto take = static_cast<std::size_t>(std::ceil(cpu_share * double(held.size()) - 1e-9));
+        if (cpu_auto && cpu_seconds_per_expert > 0.0 && copy_seconds_per_byte > 0.0) {
+            const double g = copy_seconds_per_byte * double(layer.ram_entry_bytes);
+            const double c = cpu_seconds_per_expert;
+            take = std::min(held.size(),
+                            static_cast<std::size_t>(std::lround(double(held.size()) * g / (c + g))));
+        }
         if (take == 0) { return; }
         held.resize(take);
         cpu_layer       = index;
@@ -1474,6 +1673,7 @@ struct ExpertStream::Impl {
 
     void compute_cpu(const std::uint16_t* m, std::int32_t tokens) {
         if (cpu_jobs.empty()) { return; }
+        const auto started   = std::chrono::steady_clock::now();
         Layer& layer         = layers[cpu_layer];
         const auto& gate_p   = layer.spec.cpu[0];
         const auto& up_p     = layer.spec.cpu[1];
@@ -1567,11 +1767,16 @@ struct ExpertStream::Impl {
                                std::size_t(hidden), cpu_backend);
         }, [] {}, false);
         *static_cast<std::int32_t*>(cpu_count->data()) = first;
-        // The experts return to the RAM tier's order with this use counted.
+        smooth(cpu_seconds_per_expert,
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() /
+                   double(cpu_jobs.size()));
+        // The experts return to the RAM tier's order with this use counted, except those whose
+        // promotion copy still reads the entry.
         for (const CpuJob& job : cpu_jobs) {
             RamSlot& entry = tier.slots[job.entry];
             count_use(entry.layer, entry.expert);
-            entry.score  = layer.score[std::size_t(entry.expert)];
+            entry.score = layer.score[std::size_t(entry.expert)];
+            if (job.promote) { continue; }
             entry.pinned = false;
             tier.cold[entry.cls].insert({entry.score, job.entry});
         }
@@ -1641,6 +1846,7 @@ struct ExpertStream::Impl {
         Pool& pool   = pools.at(layer.pool);
         ++call;
         if (!cpu_jobs.empty()) { throw std::logic_error("expert stream: compute_cpu was not called"); }
+        commit_promotion(index);
         cpu_pair_count = 0;
         if (!dump_path.empty()) { dump(); }
         std::vector<std::int32_t> needed;
@@ -1688,7 +1894,7 @@ struct ExpertStream::Impl {
                 pool.classes[slot.cls].released.push_back(static_cast<std::uint32_t>(s));
             }
         }
-        if (missing.empty() && !layer.dirty) { return; }
+        if (missing.empty() && !layer.dirty && (!promote || cpu_jobs.empty())) { return; }
         RankBinding bind(device, layer.spec.rank);
         const cudaStream_t stream = layer.spec.stream;
         const auto start          = std::chrono::steady_clock::now();
@@ -1777,12 +1983,14 @@ struct ExpertStream::Impl {
                 count_use(slot);
                 layer.slot_of[expert] = static_cast<std::int32_t>(s);
             }
+            if (promote) { reserve_promotions(index, pool); }
         } catch (...) {
             // Slots taken for experts whose copies never ran: forget every resident.
             forget_residents();
             throw;
         }
         flush(stream);
+        if (!promotions[index].items.empty()) { start_promotion(index, stream); }
         layer.dirty = false;
         auto* tables = static_cast<std::byte*>(layer.table_staging->data());
         for (int k = 0; k < 3; ++k) {
