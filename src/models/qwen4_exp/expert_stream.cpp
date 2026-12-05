@@ -232,6 +232,9 @@ struct ExpertStream::Impl {
         // Its experts, once loaded, are never evicted (NINFER_MTP_ALL_EXPERTS=1 on the MTP
         // block's layer, the one marked own_pool).
         bool locked = false;
+        // Every route to each expert since startup, plus half the counts of the profile preload()
+        // was given: the routing profile the server saves (totals()).
+        std::vector<std::uint64_t> totals;
         std::vector<std::int32_t> slot_of;
         // Each expert's decayed use count in log form, wherever the expert is: at layer call t the
         // count is exp(score + t * log_decay). Every count decays by the same factor per call, so
@@ -365,6 +368,7 @@ struct ExpertStream::Impl {
         }
         for (Layer& layer : layers) {
             layer.ram_of.assign(layer.slot_of.size(), -1);
+            layer.totals.assign(layer.slot_of.size(), 0);
             layer.score.assign(layer.slot_of.size(), -std::numeric_limits<double>::infinity());
             std::uint64_t at = 0;
             for (int k = 0; k < 3; ++k) {
@@ -1380,6 +1384,7 @@ struct ExpertStream::Impl {
                 << " hits " << stats.ram_hits << " kept " << ram_kept << " dropped " << ram_dropped
                 << " skipped " << ram_skipped << " conversions " << ram_conversions
                 << " relocations " << ram_relocations << "\n";
+            out << "# preloaded " << stats.preloaded << "\n";
             out << "# cpu share " << cpu_share << " experts " << stats.cpu_experts << " pairs "
                 << stats.cpu_pairs << "\n";
             for (std::size_t p = 0; p < pools.size(); ++p) {
@@ -1574,6 +1579,62 @@ struct ExpertStream::Impl {
         ram_check("cpu");
     }
 
+    // Loads the experts a routing profile ranks highest, coldest first, so the hottest end in the
+    // device slots and those evicted to make room for them end in the RAM tier.
+    void preload(const std::vector<std::vector<std::uint64_t>>& counts) {
+        struct Item {
+            std::uint64_t count;
+            std::uint32_t layer, expert;
+        };
+        std::vector<Item> items;
+        for (std::size_t l = 0; l < layers.size() && l < counts.size(); ++l) {
+            Layer& layer = layers[l];
+            if (counts[l].size() != layer.slot_of.size()) { continue; }
+            for (std::size_t e = 0; e < counts[l].size(); ++e) {
+                layer.totals[e] += counts[l][e] / 2;
+                if (counts[l][e] > 0) {
+                    items.push_back({counts[l][e], std::uint32_t(l), std::uint32_t(e)});
+                }
+            }
+        }
+        std::sort(items.begin(), items.end(),
+                  [](const Item& a, const Item& b) { return a.count > b.count; });
+        std::uint64_t budget = tier.bytes;
+        for (const Pool& pool : pools) { budget += pool.storage.bytes + pool.grown.bytes; }
+        std::size_t take = 0;
+        for (std::uint64_t used = 0; take < items.size(); ++take) {
+            const auto& spec = layers[items[take].layer].spec;
+            std::uint64_t bytes = 0;
+            for (int k = 0; k < 3; ++k) { bytes += spec.experts[k][items[take].expert].bytes; }
+            if (used + bytes > budget) { break; }
+            used += bytes;
+        }
+        items.resize(take);
+        std::reverse(items.begin(), items.end());
+        constexpr std::size_t kChunk = 512;
+        std::vector<std::vector<std::int32_t>> by_layer(layers.size());
+        for (std::size_t start = 0; start < items.size(); start += kChunk) {
+            for (auto& ids : by_layer) { ids.clear(); }
+            for (std::size_t i = start; i < std::min(items.size(), start + kChunk); ++i) {
+                by_layer[items[i].layer].push_back(std::int32_t(items[i].expert));
+            }
+            for (std::size_t l = 0; l < layers.size(); ++l) {
+                if (by_layer[l].empty()) { continue; }
+                prepare(l, by_layer[l], false, false);
+                // The next call reuses the layer's pinned table staging.
+                RankBinding bind(device, layers[l].spec.rank);
+                CUDA_CHECK(cudaStreamSynchronize(layers[l].spec.stream));
+            }
+        }
+        stats.preloaded = items.size();
+    }
+
+    [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const {
+        std::vector<std::vector<std::uint64_t>> out;
+        for (const Layer& layer : layers) { out.push_back(layer.totals); }
+        return out;
+    }
+
     void prepare(std::size_t index, std::span<const std::int32_t> ids, bool release_others,
                  bool cpu) {
         Layer& layer = layers.at(index);
@@ -1599,6 +1660,7 @@ struct ExpertStream::Impl {
         for (const std::int32_t expert : needed) {
             ++stats.routes;
             ++layer_routes[index];
+            ++layer.totals[std::size_t(expert)];
             const std::int32_t slot = layer.slot_of[expert];
             if (slot >= 0) {
                 ++stats.hits;
@@ -1786,6 +1848,12 @@ ExpertStream::Ranges ExpertStream::storage(std::size_t layer) const {
 std::vector<std::uint64_t> ExpertStream::grow(std::span<const std::uint64_t> bytes_by_rank) {
     return impl_->grow(bytes_by_rank);
 }
+
+void ExpertStream::preload(const std::vector<std::vector<std::uint64_t>>& counts) {
+    impl_->preload(counts);
+}
+
+std::vector<std::vector<std::uint64_t>> ExpertStream::totals() const { return impl_->totals(); }
 
 std::uint64_t ExpertStream::pool_bytes(std::size_t rank) const {
     std::uint64_t bytes = 0;

@@ -228,6 +228,8 @@ public:
     // the automatic expert cache (host, disk or native host experts) what each device still has
     // free beyond `keep_free_bytes`, as more slots. No effect without one.
     void grow_expert_cache(std::uint64_t keep_free_bytes);
+    // Disk experts: fills the expert slots and RAM tier from --expert-profile, if the file exists.
+    void preload_experts();
     // Device bytes, on the rank that took the most, of the CUDA Graphs the warm-up captured
     // (zero without CUDA Graphs).
     [[nodiscard]] std::uint64_t graph_bytes() const;

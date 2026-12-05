@@ -67,6 +67,7 @@ struct ExpertStreamStats {
     // Experts and pairs the CPU computed from the RAM tier instead of copying them to the device.
     std::uint64_t cpu_experts = 0;
     std::uint64_t cpu_pairs   = 0;
+    std::uint64_t preloaded = 0; // experts preload() loaded
 };
 
 class ExpertStream {
@@ -116,6 +117,11 @@ public:
     // budget sizes (not a layer's own slots, which hold its widest call), from `bytes_by_rank`,
     // taken before any slot that holds an expert. Returns the bytes each rank gave. At most once.
     std::vector<std::uint64_t> grow(std::span<const std::uint64_t> bytes_by_rank);
+    // Fills the device slots, then the RAM tier, with the experts `counts` (a routing profile:
+    // per layer, routes per expert) ranks highest. Call once, after grow and before serving.
+    void preload(const std::vector<std::vector<std::uint64_t>>& counts);
+    // Routes per expert since startup plus half the preloaded profile's: the profile to save.
+    [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
     // The device memory the pools of `rank` hold.
     [[nodiscard]] std::uint64_t pool_bytes(std::size_t rank) const;
 

@@ -475,6 +475,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // With --expert-cache-mib auto, what startup left free beyond a margin becomes expert
         // slots; an explicit size is the cache's size.
         if (!options.expert_cache_bytes) { instance->executor->grow_expert_cache(kGrowthMargin); }
+        instance->executor->preload_experts();
         warm.complete();
     }
     instance->free_after_weights = free_after_weights;

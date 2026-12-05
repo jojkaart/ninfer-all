@@ -67,6 +67,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <filesystem>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -1493,7 +1494,9 @@ struct Executor::Impl {
         if (!native_host && options.hybrid_experts.adaptive_cache) {
             throw std::invalid_argument("--expert-cache-adaptive requires native host experts");
         }
+        // Disk experts read a profile to preload their slots and RAM tier, and record one.
         if (!native_host && model.options().experts != ExpertResidency::Host &&
+            model.options().experts != ExpertResidency::Disk &&
             (!options.hybrid_experts.routing_profile.empty() ||
              !options.hybrid_experts.record_profile.empty())) {
             throw std::invalid_argument("expert routing profiles require host experts");
@@ -7568,6 +7571,18 @@ struct Executor::Impl {
         warming = false;
     }
 
+    // Disk experts with --expert-profile: the profile's hottest experts fill the slots and the RAM
+    // tier before the first request. A missing file (the first start) leaves them empty.
+    void preload_experts() {
+        const auto& path = options.hybrid_experts.routing_profile;
+        if (!stream || path.empty() || !std::filesystem::exists(path)) { return; }
+        std::vector<std::size_t> widths;
+        for (const auto& [plan, moe] : expert_layers()) {
+            widths.push_back(plan->moe.gate.pointers.size());
+        }
+        stream->preload(read_expert_profile(path, model.info().artifact_id, widths));
+    }
+
     void grow_expert_cache(std::uint64_t keep) {
         if (!cache && !stream && !hybrid) { return; }
         std::vector<std::uint64_t> bytes(device.size(), 0);
@@ -9030,6 +9045,7 @@ bool Executor::loop_cd_off(std::uint32_t sequence) const {
 
 void Executor::warm_up() { impl_->warm_up(); }
 std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step(); }
+void Executor::preload_experts() { impl_->preload_experts(); }
 void Executor::grow_expert_cache(std::uint64_t keep_free_bytes) {
     impl_->grow_expert_cache(keep_free_bytes);
 }
@@ -9201,6 +9217,8 @@ void Executor::save_expert_profile() const {
         write_expert_profile(path, impl_->model.info().artifact_id, impl_->hybrid->route_counts());
     } else if (impl_->cache) {
         write_expert_profile(path, impl_->model.info().artifact_id, impl_->cache->totals());
+    } else if (impl_->stream) {
+        write_expert_profile(path, impl_->model.info().artifact_id, impl_->stream->totals());
     }
 }
 void Executor::bind_cancellation(const std::atomic<bool>* cancelled) noexcept {
