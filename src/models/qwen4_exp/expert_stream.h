@@ -76,6 +76,9 @@ struct ExpertStreamStats {
     std::uint64_t promotions_refused = 0;
     std::uint64_t preloaded = 0; // experts preload() loaded
     std::uint64_t prefetched = 0; // experts copied ahead of a prompt pass's next layer
+    std::uint64_t prefetched_ssd = 0; // of them, read from the files in the background
+    // Experts only in the files that a prefetch left to the next layer: no room in the buffer.
+    std::uint64_t prefetch_ssd_skipped = 0;
 };
 
 class ExpertStream {

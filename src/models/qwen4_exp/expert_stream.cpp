@@ -11,6 +11,7 @@
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
 #include <algorithm>
+#include <atomic>
 #include <optional>
 #include <set>
 #include <cmath>
@@ -386,6 +387,9 @@ struct ExpertStream::Impl {
         std::uint64_t seq = 0; // the write-back's sequence number; 0 without writes
         std::uint64_t bytes = 0;
         cudaEvent_t start = nullptr, end = nullptr;
+        // Some items are read from the files by the SSD prefetch: their copies are queued later,
+        // so start to end is no copy rate.
+        bool ssd = false;
     };
     // Write-backs started on a copy stream, oldest first, until known to have landed.
     struct Writeback {
@@ -403,6 +407,25 @@ struct ExpertStream::Impl {
     // while this layer computes, instead of on the compute stream once the next layer's routes
     // are known (NINFER_EXPERT_PREFETCH=0 turns it off).
     bool prefetch = true;
+    // The next layer's experts that are only in the files are read by background threads into a
+    // pinned buffer while this layer computes, instead of by the next layer's prepare() while the
+    // device waits; their copies go on the copy stream once the reads have finished. The buffer
+    // (NINFER_EXPERT_PREFETCH_MIB, default 96; 0 turns this off) has two halves that alternate,
+    // so a new prefetch's reads never wait for the copies out of the previous one.
+    static constexpr std::uint32_t kNoEntry = std::numeric_limits<std::uint32_t>::max();
+    static constexpr std::size_t kSsdReadThreads = 4;
+    std::size_t ssd_half_bytes = 0;
+    std::unique_ptr<PinnedHostBuffer> ssd_buffer;
+    std::array<cudaEvent_t, 2> ssd_half_done{};
+    std::size_t ssd_half = 0;
+    std::unique_ptr<ReadPool> ssd_reads;
+    struct SsdJob {
+        bool active = false; // reads started, copies not queued yet
+        std::size_t layer = 0, half = 0;
+        std::vector<Read> reads;
+        std::vector<Copy> copies;
+        std::atomic<std::size_t> left{0}; // reads not finished
+    } ssd_job;
     // While reserve_promotions() or prefetch_next() collects write-backs for the copy stream: the
     // list and its sequence number. Those copies run only once the batch has been sent, so a tier
     // change that goes into the batch first moves them into it (demote_reserved), in order.
@@ -576,6 +599,13 @@ struct ExpertStream::Impl {
         if (const char* value = std::getenv("NINFER_EXPERT_PREFETCH");
             value != nullptr && std::string_view(value) == "0") {
             prefetch = false;
+        }
+        if (prefetch) {
+            std::size_t mib = 96;
+            if (const char* value = std::getenv("NINFER_EXPERT_PREFETCH_MIB"); value != nullptr) {
+                mib = static_cast<std::size_t>(std::max(0, std::atoi(value)));
+            }
+            ssd_half_bytes = (mib << 20U) / 2;
         }
         prefetch_sync = std::getenv("NINFER_EXPERT_PREFETCH_SYNC") != nullptr;
         verify        = std::getenv("NINFER_EXPERT_VERIFY") != nullptr;
@@ -992,6 +1022,14 @@ struct ExpertStream::Impl {
     }
 
     ~Impl() {
+        if (ssd_job.active) {
+            try {
+                ssd_reads->finish();
+            } catch (...) {}
+        }
+        for (cudaEvent_t event : ssd_half_done) {
+            if (event != nullptr) { cudaEventDestroy(event); }
+        }
         for (std::size_t rank = 0; rank < copy_streams.size(); ++rank) {
             if (copy_streams[rank] == nullptr) { continue; }
             RankBinding bind(device, rank);
@@ -1036,6 +1074,15 @@ struct ExpertStream::Impl {
     // given, and the slots do not record which. Later calls read what they route to again. The
     // half being filled keeps its cursor, so no staged byte a queued copy still reads is reused.
     void forget_residents() {
+        // The SSD prefetch's reads fill a buffer whose copies are never queued now.
+        if (ssd_job.active) {
+            ssd_job.active = false;
+            try {
+                ssd_reads->finish();
+            } catch (...) {}
+            ssd_job.reads.clear();
+            ssd_job.copies.clear();
+        }
         // Promotion copies still read RAM entries and write slots that are about to be reused.
         for (std::size_t rank = 0; rank < copy_streams.size(); ++rank) {
             if (copy_streams[rank] == nullptr) { continue; }
@@ -1048,6 +1095,7 @@ struct ExpertStream::Impl {
             promotion.writes.clear();
             promotion.seq   = 0;
             promotion.bytes = 0;
+            promotion.ssd   = false;
         }
         ram_settle(); // every copy stream is idle: all write-backs have landed
         for (auto& pool : pools) {
@@ -1729,7 +1777,9 @@ struct ExpertStream::Impl {
                 << " hits " << stats.ram_hits << " kept " << ram_kept << " dropped " << ram_dropped
                 << " skipped " << ram_skipped << " conversions " << ram_conversions
                 << " relocations " << ram_relocations << "\n";
-            out << "# preloaded " << stats.preloaded << " prefetched " << stats.prefetched << "\n";
+            out << "# preloaded " << stats.preloaded << " prefetched " << stats.prefetched
+                << " of them from the files " << stats.prefetched_ssd << " skipped "
+                << stats.prefetch_ssd_skipped << "\n";
             out << "# cpu share " << (cpu_auto ? std::string("auto") : std::to_string(cpu_share))
                 << " experts " << stats.cpu_experts << " pairs " << stats.cpu_pairs << " promoted "
                 << stats.promotions << " refused " << stats.promotions_refused
@@ -1892,6 +1942,7 @@ struct ExpertStream::Impl {
             promotion.seq = 0;
         }
         for (const auto& item : promotion.items) {
+            if (item.entry == kNoEntry) { continue; } // ssd_finish() queues it
             const Slot& slot     = pool.slots[item.slot];
             const RamSlot& entry = tier.slots[item.entry];
             const auto& offset   = pool.classes[slot.cls].offset;
@@ -1904,10 +1955,38 @@ struct ExpertStream::Impl {
         CUDA_CHECK(cudaEventRecord(promotion.end, copies));
     }
 
+    // Queues the SSD prefetch's copies on the copy stream once its reads have finished (with
+    // `wait`, after waiting for them), behind its promotion's write-backs; the promotion's end
+    // then covers them.
+    void ssd_finish(bool wait) {
+        if (!ssd_job.active) { return; }
+        if (!wait && ssd_job.left.load(std::memory_order_acquire) != 0) { return; }
+        ssd_job.active = false;
+        try {
+            ssd_reads->finish();
+        } catch (const FileReadError&) {
+            forget_residents();
+            throw;
+        }
+        const Layer& target  = layers[ssd_job.layer];
+        Promotion& promotion = promotions[ssd_job.layer];
+        RankBinding bind(device, target.spec.rank);
+        const cudaStream_t copies = copy_streams[target.spec.rank];
+        for (const Copy& copy : ssd_job.copies) {
+            CUDA_CHECK(cudaMemcpyAsync(copy.target, copy.source, copy.bytes, cudaMemcpyHostToDevice,
+                                       copies));
+        }
+        CUDA_CHECK(cudaEventRecord(ssd_half_done[ssd_job.half], copies));
+        CUDA_CHECK(cudaEventRecord(promotion.end, copies));
+        ssd_job.reads.clear();
+        ssd_job.copies.clear();
+    }
+
     // Makes layer `index`'s promoted experts resident: the compute stream waits for their copies
     // (long done, one pass later), the tables point at their slots, and their RAM entries become
     // holes. The copies' duration, when already known, updates the copy rate.
     void commit_promotion(std::size_t index) {
+        if (ssd_job.active && ssd_job.layer == index) { ssd_finish(true); }
         Promotion& promotion = promotions[index];
         if (promotion.items.empty()) { return; }
         Layer& layer = layers[index];
@@ -1915,7 +1994,7 @@ struct ExpertStream::Impl {
         RankBinding bind(device, layer.spec.rank);
         CUDA_CHECK(cudaStreamWaitEvent(layer.spec.stream, promotion.end, 0));
         const cudaError_t done = cudaEventQuery(promotion.end);
-        if (done == cudaSuccess) {
+        if (done == cudaSuccess && !promotion.ssd) {
             float ms = 0.0F;
             if (cudaEventElapsedTime(&ms, promotion.start, promotion.end) == cudaSuccess &&
                 promotion.bytes > 0) {
@@ -1935,13 +2014,16 @@ struct ExpertStream::Impl {
             for (int k = 0; k < 3; ++k) {
                 verify_expert("commit", index, item.expert, k, layer.mirror[k][std::size_t(item.expert)], true);
             }
-            tier.slots[item.entry].pinned            = false;
-            ram_hole(item.entry);
+            if (item.entry != kNoEntry) {
+                tier.slots[item.entry].pinned = false;
+                ram_hole(item.entry);
+            }
             ++stats.promotions;
         }
         layer.dirty = true;
         promotion.items.clear();
         promotion.bytes = 0;
+        promotion.ssd   = false;
         ram_check("promote");
     }
 
@@ -2199,23 +2281,16 @@ struct ExpertStream::Impl {
         Pool& pool = pools[target.pool];
         RankBinding bind(device, target.spec.rank);
         const auto experts = static_cast<std::int32_t>(target.slot_of.size());
+        // An earlier prefetch whose layer never ran: its copies go before its slots are reused.
+        ssd_finish(true);
         std::optional<Reserving> reserving_scope(std::in_place, *this, promotion.writes, promotion.seq);
-        for (std::int32_t expert = 0; expert < experts; ++expert) {
-            if (target.slot_of[std::size_t(expert)] >= 0) { continue; }
-            const std::int32_t held = target.ram_of[std::size_t(expert)];
-            if (held < 0 || tier.slots[std::size_t(held)].pinned) { continue; }
-            // Out of the coldest-first order while room is made, as a miss's entry is.
-            RamSlot& entry = tier.slots[std::size_t(held)];
-            tier.cold[entry.cls].erase({entry.score, static_cast<std::uint32_t>(held)});
-            entry.pinned = true;
+        // A pending slot for `expert` of the next layer, its victim's write-back reserved; -1 when
+        // the pool has none to give.
+        auto take = [&](std::int32_t expert) -> std::int64_t {
             std::size_t s = 0;
             try {
                 s = acquire(pool, target.cls);
-            } catch (const std::runtime_error&) {
-                entry.pinned = false;
-                tier.cold[entry.cls].insert({entry.score, static_cast<std::uint32_t>(held)});
-                break;
-            }
+            } catch (const std::runtime_error&) { return -1; }
             Slot& slot = pool.slots[s];
             if (slot.expert >= 0) {
                 Layer& owner             = layers[std::size_t(slot.layer)];
@@ -2231,7 +2306,6 @@ struct ExpertStream::Impl {
                 owner.slot_of[std::size_t(slot.expert)] = -1;
                 ++evictions;
             }
-            // Making room may have moved nothing pinned, so the entry is where it was.
             const auto& offset = pool.classes[slot.cls].offset;
             zero_tail(slot, slot.base + offset[2], target.spec.experts[2][expert].bytes,
                       &promotion.writes);
@@ -2241,9 +2315,100 @@ struct ExpertStream::Impl {
             slot.referenced = true;
             slot.released   = false;
             slot.pending    = true;
+            return static_cast<std::int64_t>(s);
+        };
+        for (std::int32_t expert = 0; expert < experts; ++expert) {
+            if (target.slot_of[std::size_t(expert)] >= 0) { continue; }
+            const std::int32_t held = target.ram_of[std::size_t(expert)];
+            if (held < 0 || tier.slots[std::size_t(held)].pinned) { continue; }
+            // Out of the coldest-first order while room is made, as a miss's entry is. Making
+            // room moves nothing pinned, so the entry stays where it is.
+            RamSlot& entry = tier.slots[std::size_t(held)];
+            tier.cold[entry.cls].erase({entry.score, static_cast<std::uint32_t>(held)});
+            entry.pinned = true;
+            const std::int64_t s = take(expert);
+            if (s < 0) {
+                entry.pinned = false;
+                tier.cold[entry.cls].insert({entry.score, static_cast<std::uint32_t>(held)});
+                break;
+            }
             promotion.items.push_back({expert, static_cast<std::uint32_t>(s), static_cast<std::uint32_t>(held)});
             for (int k = 0; k < 3; ++k) { promotion.bytes += target.spec.experts[k][expert].bytes; }
             ++stats.prefetched;
+        }
+        // The experts only in the files, hottest first, as many as a buffer half holds.
+        std::size_t ssd_used = 0;
+        if (ssd_half_bytes > 0 && windows.empty()) {
+            std::vector<std::pair<double, std::int32_t>> wanted;
+            for (std::int32_t expert = 0; expert < experts; ++expert) {
+                if (target.slot_of[std::size_t(expert)] < 0 && target.ram_of[std::size_t(expert)] < 0 &&
+                    target.spec.experts[0][std::size_t(expert)].pinned == nullptr) {
+                    wanted.push_back({target.score[std::size_t(expert)], expert});
+                }
+            }
+            if (!wanted.empty() && !ssd_buffer) {
+                ssd_buffer = std::make_unique<PinnedHostBuffer>(2 * ssd_half_bytes);
+                ssd_reads  = std::make_unique<ReadPool>(kSsdReadThreads, "expert prefetch");
+                for (auto& event : ssd_half_done) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                }
+            }
+            const std::size_t half = ssd_half;
+            bool free_half         = !wanted.empty();
+            if (free_half) {
+                // Two layers back its copies were queued: normally long done, else skip a turn.
+                const cudaError_t done = cudaEventQuery(ssd_half_done[half]);
+                if (done == cudaErrorNotReady) {
+                    (void)cudaGetLastError();
+                    free_half = false;
+                    stats.prefetch_ssd_skipped += wanted.size();
+                } else {
+                    CUDA_CHECK(done);
+                }
+            }
+            if (free_half) {
+                ssd_half = 1 - ssd_half;
+                std::sort(wanted.begin(), wanted.end(), std::greater<>());
+                std::byte* base = static_cast<std::byte*>(ssd_buffer->data()) + half * ssd_half_bytes;
+                ssd_job.reads.clear();
+                ssd_job.copies.clear();
+                for (const auto& [score, expert] : wanted) {
+                    std::uint64_t bytes = 0;
+                    for (int k = 0; k < 3; ++k) { bytes += aligned(target.spec.experts[k][expert].bytes); }
+                    if (ssd_used + bytes > ssd_half_bytes) {
+                        ++stats.prefetch_ssd_skipped;
+                        continue;
+                    }
+                    const std::int64_t s = take(expert);
+                    if (s < 0) { break; }
+                    const Slot& slot   = pool.slots[std::size_t(s)];
+                    const auto& offset = pool.classes[slot.cls].offset;
+                    for (int k = 0; k < 3; ++k) {
+                        const ExpertLocation& location = target.spec.experts[k][expert];
+                        std::byte* buffer              = base + ssd_used;
+                        std::uint64_t at               = 0;
+                        for (const auto& run : location.runs) {
+                            if (run.bytes == 0) { continue; }
+                            const auto& copies =
+                                mirror_files.empty() || expert_mirror_copy(run.offset) == 0
+                                    ? files
+                                    : mirror_files;
+                            ssd_job.reads.push_back({copies.at(run.file).get(), run.offset, buffer + at,
+                                                     static_cast<std::size_t>(run.bytes)});
+                            at += run.bytes;
+                        }
+                        ssd_job.copies.push_back({slot.base + offset[k], buffer,
+                                                  static_cast<std::size_t>(location.bytes)});
+                        ssd_used += aligned(location.bytes);
+                        stats.read_bytes += location.bytes;
+                    }
+                    promotion.items.push_back({expert, static_cast<std::uint32_t>(s), kNoEntry});
+                    promotion.ssd = true;
+                    ++stats.prefetched;
+                    ++stats.prefetched_ssd;
+                }
+                ssd_job.half = half;
+            }
         }
         reserving_scope.reset();
         if (prefetch_batch && !promotion.writes.empty()) {
@@ -2263,6 +2428,7 @@ struct ExpertStream::Impl {
             if (verify) {
                 CUDA_CHECK(cudaDeviceSynchronize());
                 for (const auto& item : promotion.items) {
+                    if (item.entry == kNoEntry) { continue; }
                     for (int k = 0; k < 3; ++k) {
                         verify_expert("prefetch source", next, item.expert, k,
                                       tier.slots[item.entry].base + target.ram_offset[k], false);
@@ -2270,9 +2436,23 @@ struct ExpertStream::Impl {
                 }
             }
             start_promotion(next, layer.spec.stream);
-            if (prefetch_sync) { CUDA_CHECK(cudaDeviceSynchronize()); }
+            if (!ssd_job.reads.empty()) {
+                ssd_job.layer  = next;
+                ssd_job.active = true;
+                ssd_job.left.store(ssd_job.reads.size(), std::memory_order_relaxed);
+                ssd_reads->start(ssd_job.reads.size(), [this](std::size_t i) {
+                    const Read& read = ssd_job.reads[i];
+                    read.file->read(read.offset, read.destination, read.bytes);
+                    ssd_job.left.fetch_sub(1, std::memory_order_release);
+                });
+            }
+            if (prefetch_sync) {
+                ssd_finish(true);
+                CUDA_CHECK(cudaDeviceSynchronize());
+            }
             verify_kept_entries();
             if (verify) {
+                ssd_finish(true);
                 const auto& items = promotion.items;
                 for (const auto& item : items) {
                     const Slot& slot   = pool.slots[item.slot];
@@ -2421,6 +2601,7 @@ struct ExpertStream::Impl {
                  bool cpu) {
         // A call that left no CPU products (compute_cpu not called) still starts its copies.
         start_due_promotion();
+        ssd_finish(false);
         Layer& layer = layers.at(index);
         Pool& pool   = pools.at(layer.pool);
         batch_stream = layer.spec.stream;
