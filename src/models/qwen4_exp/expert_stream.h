@@ -75,6 +75,7 @@ struct ExpertStreamStats {
     // CPU experts not promoted: not hot enough to evict the coldest slot's expert for.
     std::uint64_t promotions_refused = 0;
     std::uint64_t preloaded = 0; // experts preload() loaded
+    std::uint64_t prefetched = 0; // experts copied ahead of a prompt pass's next layer
 };
 
 class ExpertStream {

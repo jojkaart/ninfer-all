@@ -1115,6 +1115,7 @@ struct Executor::Impl {
     bool prompt_pass = false;
     // A pass of `decode` (a step of each sequence of the batch).
     bool decoding_pass = false;
+    std::vector<ExpertStream::PassSpan> span_parts; // a span call's chunks, for the stream
 
     [[nodiscard]] DType scalar_dtype() const {
         return config.fp32_direct ? DType::FP32 : DType::BF16;
@@ -7321,6 +7322,19 @@ struct Executor::Impl {
                     span_last = c + 1 == calls.size();
                     Tensor stack(rank.stack, DType::FP32, {h, hc, t});
                     Tensor inject(rank.inject, DType::FP32, {hc, t});
+                    if (stream) {
+                        // A span's expert calls are prompt calls of their chunks' sequences
+                        // (pass() describes the other passes).
+                        span_parts.clear();
+                        for (std::size_t j = k; j < last; ++j) {
+                            span_parts.push_back(
+                                {.sequence = chunks[j].sequence->slot,
+                                 .column   = static_cast<std::int32_t>(chunks[j].at - chunks[k].at),
+                                 .count    = chunks[j].count,
+                                 .position = chunks[j].first});
+                        }
+                        stream->begin_pass(true, span_parts);
+                    }
                     if (last == k + 1) {
                         run_moe(plan, rank, t, i);
                         ops::hyper_connection_write(stack, Tensor(rank.y, DType::FP32, {h, t}),

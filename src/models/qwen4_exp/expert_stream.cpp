@@ -398,6 +398,61 @@ struct ExpertStream::Impl {
     // The compute stream of the call being prepared: where copies touching the RAM tier queue.
     cudaStream_t batch_stream = nullptr;
     bool promote = true;
+    // A prompt call of at least kPrefetchTokens routes to nearly every expert of a layer, so the
+    // next layer's experts held in the RAM tier are copied to device slots on the copy stream
+    // while this layer computes, instead of on the compute stream once the next layer's routes
+    // are known (NINFER_EXPERT_PREFETCH=0 turns it off).
+    bool prefetch = true;
+    // While reserve_promotions() or prefetch_next() collects write-backs for the copy stream: the
+    // list and its sequence number. Those copies run only once the batch has been sent, so a tier
+    // change that goes into the batch first moves them into it (demote_reserved), in order.
+    std::vector<Copy>* reserving = nullptr;
+    std::uint64_t* reserving_seq = nullptr;
+    bool prefetch_sync = false; // debugging: the device finishes each prefetch before going on
+    // Debugging (NINFER_EXPERT_VERIFY): compares an expert's bytes with the artifact's where it is
+    // used, and names the first mismatches.
+    bool verify = false;
+    bool prefetch_batch = false; // debugging: the prefetch's write-backs go into the batch
+    std::size_t verify_failures = 0;
+    struct Kept { std::int32_t layer, expert; std::uint32_t entry; const char* where; std::int32_t in_layer = -1, in_expert = -1; };
+    std::int32_t keep_note_layer = -1, keep_note_expert = -1; // the expert taking the victim's slot
+    std::vector<Kept> verify_kept; // write-backs to check once they land
+    const char* keep_where = "miss";
+    void verify_kept_entries() {
+        if (!verify || verify_kept.empty()) { return; }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<Kept> later; // write-backs reserved but not started yet
+        for (const Kept& kept : verify_kept) {
+            const RamSlot& entry = tier.slots[kept.entry];
+            if (entry.layer != kept.layer || entry.expert != kept.expert) { continue; } // moved on
+            if (entry.written > writeback_done &&
+                (writebacks.empty() || writebacks.back().seq < entry.written)) {
+                later.push_back(kept);
+                continue;
+            }
+            const std::size_t before = verify_failures;
+            for (int k = 0; k < 3; ++k) {
+                verify_expert(kept.where, std::size_t(kept.layer), kept.expert, k,
+                              entry.base + layers[std::size_t(kept.layer)].ram_offset[k], false);
+            }
+            if (verify_failures > before && kept.in_layer >= 0) {
+                const auto& in = layers[std::size_t(kept.in_layer)].spec.experts[0][std::size_t(kept.in_expert)];
+                std::vector<std::byte> want(in.bytes);
+                std::uint64_t at = 0;
+                for (const auto& run : in.runs) {
+                    if (run.bytes == 0) { continue; }
+                    files.at(run.file)->read(run.offset, want.data() + at, run.bytes);
+                    at += run.bytes;
+                }
+                const auto* got = entry.base + layers[std::size_t(kept.layer)].ram_offset[0];
+                const bool same = std::memcmp(want.data(), got, std::min<std::uint64_t>(in.bytes, layers[std::size_t(kept.layer)].spec.experts[0][std::size_t(kept.expert)].bytes)) == 0;
+                std::fprintf(stderr, "[expert-verify]   entry %u: incoming layer %d expert %d %s\n",
+                             kept.entry, kept.in_layer, kept.in_expert, same ? "MATCHES" : "does not match");
+            }
+        }
+        verify_kept = std::move(later);
+    }
+    static constexpr std::size_t kPrefetchTokens = 256;
     std::vector<Promotion> promotions;       // by layer
     std::vector<cudaStream_t> copy_streams;  // by rank, made on first use
     std::vector<cudaEvent_t> compute_marks;  // by rank: where the copies wait on the compute stream
@@ -518,6 +573,13 @@ struct ExpertStream::Impl {
             value != nullptr && std::string_view(value) == "0") {
             promote = false;
         }
+        if (const char* value = std::getenv("NINFER_EXPERT_PREFETCH");
+            value != nullptr && std::string_view(value) == "0") {
+            prefetch = false;
+        }
+        prefetch_sync = std::getenv("NINFER_EXPERT_PREFETCH_SYNC") != nullptr;
+        verify        = std::getenv("NINFER_EXPERT_VERIFY") != nullptr;
+        prefetch_batch = std::getenv("NINFER_EXPERT_PREFETCH_BATCH") != nullptr;
         promotions.resize(this->layers.size());
         std::int32_t widest_hidden = 0;
         for (const Layer& layer : layers) {
@@ -1187,6 +1249,7 @@ struct ExpertStream::Impl {
     void ram_relocate(std::uint32_t from, std::uint32_t to) {
         RamSlot& source = tier.slots[from];
         if (source.pinned) { throw std::logic_error("ram tier: an entry the CPU reads would move"); }
+        demote_reserved();
         RamSlot& target = tier.slots[to];
         Layer& owner    = layers[std::size_t(source.layer)];
         ram_ready(from, batch_stream);
@@ -1273,6 +1336,32 @@ struct ExpertStream::Impl {
         return ram_cut(c);
     }
 
+    // The write-backs reserve_promotions() or prefetch_next() has collected so far go into the
+    // batch, ahead of a batch copy that may read or overwrite their entries. Their entries' marks
+    // then name a write-back that never starts, which ram_ready() treats as landed: the batch runs
+    // on the compute stream before any later reader there, and the host reads only after it.
+    void demote_reserved() {
+        if (reserving == nullptr || reserving->empty()) { return; }
+        batch_copies.insert(batch_copies.end(), reserving->begin(), reserving->end());
+        reserving->clear();
+        if (reserving_seq != nullptr) { *reserving_seq = 0; }
+    }
+
+    // Collects write-backs into `writes` (seq `seq`) until destroyed.
+    struct Reserving {
+        Impl& impl;
+        Reserving(Impl& owner, std::vector<Copy>& writes, std::uint64_t& seq) : impl(owner) {
+            impl.reserving     = &writes;
+            impl.reserving_seq = &seq;
+        }
+        ~Reserving() {
+            impl.reserving     = nullptr;
+            impl.reserving_seq = nullptr;
+        }
+        Reserving(const Reserving&)            = delete;
+        Reserving& operator=(const Reserving&) = delete;
+    };
+
     // Expert `expert` of layer `layer_index` leaves its device slot: its
     // bytes are copied from the slot into an entry, ahead of any copy that overwrites the slot.
     // When no entry is free, it takes the room of colder experts, or is dropped if it is the
@@ -1280,6 +1369,7 @@ struct ExpertStream::Impl {
     // With `out`, the copy goes there instead of into the batch (see reserve_promotions).
     void ram_keep(std::int32_t layer_index, std::int32_t expert, std::vector<Copy>* out = nullptr) {
         if (!ram) { return; }
+        if (out == nullptr) { demote_reserved(); }
         Layer& owner       = layers[std::size_t(layer_index)];
         const double score = owner.score[std::size_t(expert)];
         if (owner.ram_of[std::size_t(expert)] >= 0) { return; }
@@ -1323,6 +1413,11 @@ struct ExpertStream::Impl {
         owner.ram_of[std::size_t(expert)] = static_cast<std::int32_t>(index);
         tier.held += owner.ram_entry_bytes;
         ++ram_kept;
+        if (verify) {
+            verify_kept.push_back({layer_index, expert, static_cast<std::uint32_t>(index),
+                                   out ? "kept entry (prefetch)" : "kept entry (miss)",
+                                   keep_note_layer, keep_note_expert});
+        }
         ram_check("keep");
     }
 
@@ -1634,7 +1729,7 @@ struct ExpertStream::Impl {
                 << " hits " << stats.ram_hits << " kept " << ram_kept << " dropped " << ram_dropped
                 << " skipped " << ram_skipped << " conversions " << ram_conversions
                 << " relocations " << ram_relocations << "\n";
-            out << "# preloaded " << stats.preloaded << "\n";
+            out << "# preloaded " << stats.preloaded << " prefetched " << stats.prefetched << "\n";
             out << "# cpu share " << (cpu_auto ? std::string("auto") : std::to_string(cpu_share))
                 << " experts " << stats.cpu_experts << " pairs " << stats.cpu_pairs << " promoted "
                 << stats.promotions << " refused " << stats.promotions_refused
@@ -1713,6 +1808,7 @@ struct ExpertStream::Impl {
     void reserve_promotions(std::size_t index, Pool& pool) {
         Layer& layer         = layers[index];
         Promotion& promotion = promotions[index];
+        const Reserving reserving_scope(*this, promotion.writes, promotion.seq);
         for (CpuJob& job : cpu_jobs) {
             std::size_t s = 0;
             try {
@@ -1725,11 +1821,11 @@ struct ExpertStream::Impl {
             Slot& slot = pool.slots[s];
             if (slot.expert >= 0) {
                 Layer& owner = layers[std::size_t(slot.layer)];
-                const std::size_t before = promotion.writes.size();
                 ram_keep(slot.layer, slot.expert, &promotion.writes);
-                if (promotion.writes.size() > before) {
+                // Kept: its copy is the list's last (a demotion inside may have emptied the rest).
+                if (const std::int32_t kept = owner.ram_of[std::size_t(slot.expert)]; kept >= 0) {
                     if (promotion.seq == 0) { promotion.seq = ++writeback_seq; }
-                    tier.slots[std::size_t(owner.ram_of[std::size_t(slot.expert)])].written = promotion.seq;
+                    tier.slots[std::size_t(kept)].written = promotion.seq;
                 }
                 owner.slot_of[std::size_t(slot.expert)] = -1;
                 ++evictions;
@@ -1836,6 +1932,9 @@ struct ExpertStream::Impl {
             slot.pending       = false;
             for (int k = 0; k < 3; ++k) { layer.mirror[k][std::size_t(item.expert)] = slot.base + offset[k]; }
             layer.slot_of[std::size_t(item.expert)] = static_cast<std::int32_t>(item.slot);
+            for (int k = 0; k < 3; ++k) {
+                verify_expert("commit", index, item.expert, k, layer.mirror[k][std::size_t(item.expert)], true);
+            }
             tier.slots[item.entry].pinned            = false;
             ram_hole(item.entry);
             ++stats.promotions;
@@ -1878,6 +1977,9 @@ struct ExpertStream::Impl {
             job.entry  = static_cast<std::uint32_t>(layer.ram_of[std::size_t(expert)]);
             ram_ready(job.entry, nullptr);
             RamSlot& entry = tier.slots[job.entry];
+            for (int k = 0; k < 3; ++k) {
+                verify_expert("cpu entry", index, expert, k, entry.base + layer.ram_offset[k], false);
+            }
             tier.cold[entry.cls].erase({entry.score, job.entry});
             entry.pinned = true;
             for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -2073,6 +2175,156 @@ struct ExpertStream::Impl {
             }
             ++stats.writeback_waits;
             return;
+        }
+    }
+
+    // After a wide prompt call of layer `index`: the next layer's experts that are held in the RAM
+    // tier and not in device slots become a promotion of that layer, started at once on the copy
+    // stream. Their slots are pending, so no miss of this layer's later calls takes them, and
+    // their entries are pinned; the next layer's prepare() switches its tables to them.
+    void prefetch_next(std::size_t index, std::span<const std::int32_t> ids, bool cpu) {
+        if (!prefetch || cpu || !pass_prompt || preloading) { return; }
+        const Layer& layer = layers.at(index);
+        const std::size_t next = index + 1;
+        if (layer.spec.own_pool || layer.spec.top <= 0 ||
+            ids.size() / std::size_t(layer.spec.top) < kPrefetchTokens || next >= layers.size()) {
+            return;
+        }
+        Layer& target        = layers[next];
+        Promotion& promotion = promotions[next];
+        if (target.spec.own_pool || target.spec.rank != layer.spec.rank || target.pool != layer.pool ||
+            !promotion.items.empty() || !promotion.writes.empty()) {
+            return;
+        }
+        Pool& pool = pools[target.pool];
+        RankBinding bind(device, target.spec.rank);
+        const auto experts = static_cast<std::int32_t>(target.slot_of.size());
+        std::optional<Reserving> reserving_scope(std::in_place, *this, promotion.writes, promotion.seq);
+        for (std::int32_t expert = 0; expert < experts; ++expert) {
+            if (target.slot_of[std::size_t(expert)] >= 0) { continue; }
+            const std::int32_t held = target.ram_of[std::size_t(expert)];
+            if (held < 0 || tier.slots[std::size_t(held)].pinned) { continue; }
+            // Out of the coldest-first order while room is made, as a miss's entry is.
+            RamSlot& entry = tier.slots[std::size_t(held)];
+            tier.cold[entry.cls].erase({entry.score, static_cast<std::uint32_t>(held)});
+            entry.pinned = true;
+            std::size_t s = 0;
+            try {
+                s = acquire(pool, target.cls);
+            } catch (const std::runtime_error&) {
+                entry.pinned = false;
+                tier.cold[entry.cls].insert({entry.score, static_cast<std::uint32_t>(held)});
+                break;
+            }
+            Slot& slot = pool.slots[s];
+            if (slot.expert >= 0) {
+                Layer& owner             = layers[std::size_t(slot.layer)];
+                keep_note_layer  = static_cast<std::int32_t>(next);
+                keep_note_expert = expert;
+                ram_keep(slot.layer, slot.expert, &promotion.writes);
+                keep_note_layer = keep_note_expert = -1;
+                // Kept: its copy is the list's last (a demotion inside may have emptied the rest).
+                if (const std::int32_t kept = owner.ram_of[std::size_t(slot.expert)]; kept >= 0) {
+                    if (promotion.seq == 0) { promotion.seq = ++writeback_seq; }
+                    tier.slots[std::size_t(kept)].written = promotion.seq;
+                }
+                owner.slot_of[std::size_t(slot.expert)] = -1;
+                ++evictions;
+            }
+            // Making room may have moved nothing pinned, so the entry is where it was.
+            const auto& offset = pool.classes[slot.cls].offset;
+            zero_tail(slot, slot.base + offset[2], target.spec.experts[2][expert].bytes,
+                      &promotion.writes);
+            slot.layer      = static_cast<std::int32_t>(next);
+            slot.expert     = expert;
+            slot.call       = call;
+            slot.referenced = true;
+            slot.released   = false;
+            slot.pending    = true;
+            promotion.items.push_back({expert, static_cast<std::uint32_t>(s), static_cast<std::uint32_t>(held)});
+            for (int k = 0; k < 3; ++k) { promotion.bytes += target.spec.experts[k][expert].bytes; }
+            ++stats.prefetched;
+        }
+        reserving_scope.reset();
+        if (prefetch_batch && !promotion.writes.empty()) {
+            batch_copies.insert(batch_copies.end(), promotion.writes.begin(), promotion.writes.end());
+            promotion.writes.clear();
+            promotion.seq = 0;
+        }
+        // Making room in the RAM tier may have queued relocations in the batch, which prepare()
+        // has already sent: they go now, ahead of the compute mark the copies wait for.
+        if (!batch_copies.empty() || !batch_reads.empty() || !direct_batch.empty()) {
+            flush(layer.spec.stream);
+        }
+        // A conversion may have moved this layer's experts after prepare() sent its tables, and
+        // its kernels are not queued yet: they must read the new places.
+        if (layer.dirty) { upload_tables(layers[index], layer.spec.stream); }
+        if (!promotion.items.empty() || !promotion.writes.empty()) {
+            if (verify) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                for (const auto& item : promotion.items) {
+                    for (int k = 0; k < 3; ++k) {
+                        verify_expert("prefetch source", next, item.expert, k,
+                                      tier.slots[item.entry].base + target.ram_offset[k], false);
+                    }
+                }
+            }
+            start_promotion(next, layer.spec.stream);
+            if (prefetch_sync) { CUDA_CHECK(cudaDeviceSynchronize()); }
+            verify_kept_entries();
+            if (verify) {
+                const auto& items = promotion.items;
+                for (const auto& item : items) {
+                    const Slot& slot   = pool.slots[item.slot];
+                    const auto& offset = pool.classes[slot.cls].offset;
+                    for (int k = 0; k < 3; ++k) {
+                        verify_expert("prefetch copied", next, item.expert, k, slot.base + offset[k], true);
+                    }
+                }
+            }
+        }
+        ram_check("prefetch");
+    }
+
+    // Debugging: `got` (on the host, or with `device` on the device) against the artifact's bytes
+    // of projection `k` of `expert` of layer `index`.
+    void verify_expert(const char* where, std::size_t index, std::int32_t expert, int k,
+                       const void* got, bool device) {
+        if (!verify || verify_failures > 20) { return; }
+        const ExpertLocation& location = layers[index].spec.experts[k][std::size_t(expert)];
+        std::vector<std::byte> want(location.bytes), have(location.bytes);
+        std::uint64_t at = 0;
+        for (const auto& run : location.runs) {
+            if (run.bytes == 0) { continue; }
+            files.at(run.file)->read(run.offset, want.data() + at, run.bytes);
+            at += run.bytes;
+        }
+        if (device) {
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemcpy(have.data(), got, location.bytes, cudaMemcpyDeviceToHost));
+        } else {
+            std::memcpy(have.data(), got, location.bytes);
+        }
+        if (std::memcmp(want.data(), have.data(), location.bytes) != 0) {
+            ++verify_failures;
+            std::size_t first = 0;
+            while (first < location.bytes && want[first] == have[first]) { ++first; }
+            std::fprintf(stderr, "[expert-verify] %s: layer %zu expert %d proj %d differs at byte %zu of %llu (call %llu)\n",
+                         where, index, expert, k, first, static_cast<unsigned long long>(location.bytes),
+                         static_cast<unsigned long long>(call));
+        }
+    }
+
+    // Sends `layer`'s tables to the device on `stream`. A copy still queued from the same staging
+    // may then read the new tables, which is as good: the kernels queued after see them either way.
+    void upload_tables(Layer& layer, cudaStream_t stream) {
+        layer.dirty  = false;
+        auto* tables = static_cast<std::byte*>(layer.table_staging->data());
+        for (int k = 0; k < 3; ++k) {
+            const std::size_t bytes = layer.mirror[k].size() * sizeof(void*);
+            std::memcpy(tables + k * bytes, layer.mirror[k].data(), bytes);
+            CUDA_CHECK(cudaMemcpyAsync(layer.spec.tables[k], tables + k * bytes, bytes,
+                                       cudaMemcpyHostToDevice, stream));
         }
     }
 
@@ -2326,16 +2578,20 @@ struct ExpertStream::Impl {
             throw;
         }
         flush(stream);
+        verify_kept_entries();
         // The copies start once the CPU has read these experts, which then come from the L3 cache
         // instead of competing with the CPU for RAM bandwidth.
         if (!promotions[index].items.empty()) { promotion_due = {index, stream}; }
-        layer.dirty = false;
-        auto* tables = static_cast<std::byte*>(layer.table_staging->data());
-        for (int k = 0; k < 3; ++k) {
-            const std::size_t bytes = layer.mirror[k].size() * sizeof(void*);
-            std::memcpy(tables + k * bytes, layer.mirror[k].data(), bytes);
-            CUDA_CHECK(cudaMemcpyAsync(layer.spec.tables[k], tables + k * bytes, bytes,
-                                       cudaMemcpyHostToDevice, stream));
+        upload_tables(layer, stream);
+        if (verify) {
+            // Decode calls: every routed expert; prompt calls: only this call's misses.
+            for (const std::int32_t expert : needed.size() <= 64 ? needed : missing) {
+                if (layer.slot_of[std::size_t(expert)] < 0) { continue; } // left to the CPU
+                for (int k = 0; k < 3; ++k) {
+                    verify_expert(missing.empty() ? "hit" : "prepare", index, expert, k,
+                                  layer.mirror[k][std::size_t(expert)], true);
+                }
+            }
         }
         stats.read_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -2357,6 +2613,7 @@ void ExpertStream::begin_pass(bool prompt, std::span<const PassSpan> spans) {
 void ExpertStream::prepare(std::size_t layer, std::span<const std::int32_t> ids,
                            bool release_others, bool cpu) {
     impl_->prepare(layer, ids, release_others, cpu);
+    impl_->prefetch_next(layer, ids, cpu);
 }
 
 bool ExpertStream::cpu_enabled() const noexcept { return impl_->cpu_share > 0.0; }
