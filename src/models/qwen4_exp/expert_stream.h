@@ -49,6 +49,8 @@ struct ExpertStreamLayer {
     // Gate, up and down for CPU products of experts held in the RAM tier; rows 0 leaves every
     // expert of the layer to the GPU.
     std::array<ExpertCpuProjection, 3> cpu{};
+    // Experts each token routes to (for weighing a prompt chunk's routes); 0 if unknown.
+    std::int32_t top = 0;
 };
 
 struct ExpertStreamStats {
@@ -68,6 +70,10 @@ struct ExpertStreamStats {
     std::uint64_t cpu_experts = 0;
     std::uint64_t cpu_pairs   = 0;
     std::uint64_t promotions  = 0; // CPU experts copied into device slots in the background
+    // Times a RAM entry was needed while a promotion's write-back into it was still running.
+    std::uint64_t writeback_waits = 0;
+    // CPU experts not promoted: not hot enough to evict the coldest slot's expert for.
+    std::uint64_t promotions_refused = 0;
     std::uint64_t preloaded = 0; // experts preload() loaded
 };
 
@@ -96,6 +102,19 @@ public:
     // So that the layer never waits for those copies, the experts the CPU computes are also copied
     // to device slots on a separate stream once compute_cpu() has read them (unless
     // NINFER_EXPERT_PROMOTE=0); the layer's next prepare() switches its tables to them.
+    // One sequence's columns in a pass: its slot, columns [column, column + count) of the call's
+    // routes, and the position of its first column.
+    struct PassSpan {
+        std::uint32_t sequence = 0;
+        std::int32_t column    = 0;
+        std::int32_t count     = 0;
+        std::uint32_t position = 0;
+    };
+    // Says what the layer calls until the next begin_pass() are: a prompt pass (its routes count
+    // as decoding the prompt would count them, for each sequence apart) or a decode or
+    // verification pass (each expert routed to counts once per call).
+    void begin_pass(bool prompt, std::span<const PassSpan> spans);
+
     void prepare(std::size_t layer, std::span<const std::int32_t> ids, bool release_others,
                  bool cpu = false);
     // Whether prepare may leave experts to the CPU: a RAM tier and NINFER_EXPERT_CPU_SHARE > 0 or

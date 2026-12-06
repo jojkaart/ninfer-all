@@ -65,6 +65,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <filesystem>
@@ -1112,6 +1113,8 @@ struct Executor::Impl {
     // A pass of `forward`: a prompt chunk, whose tensor-parallel exchanges take the prompt
     // partials (ExecutorOptions::tensor_parallel_prompt_partials).
     bool prompt_pass = false;
+    // A pass of `decode` (a step of each sequence of the batch).
+    bool decoding_pass = false;
 
     [[nodiscard]] DType scalar_dtype() const {
         return config.fp32_direct ? DType::FP32 : DType::BF16;
@@ -3532,7 +3535,8 @@ struct Executor::Impl {
                     .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
                                     plan->moe.down.table_p()},
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool    = i >= text_experts()});
+                    .own_pool    = i >= text_experts(),
+                    .top         = config.num_experts_per_tok});
                 // CPU products of experts held in the RAM tier (ExpertStream::compute_cpu): plain
                 // GGUF experts without per-expert scales.
                 if (!plan->moe.latent && plan->moe.expert_scales.data == nullptr) {
@@ -6499,6 +6503,19 @@ struct Executor::Impl {
         forget_prefetches();
         place_pools(t > kVectorTokens && !served_by_misses(t));
         if (hybrid) { hybrid->begin(cancelled, !warming); }
+        if (stream) {
+            // Disk experts count a prompt pass's routes for each sequence apart (decode demand),
+            // a decode or verification pass's once per call.
+            std::vector<ExpertStream::PassSpan> spans;
+            spans.reserve(parts.size());
+            for (const Part& part : parts) {
+                spans.push_back({.sequence = part.sequence->slot,
+                                 .column   = part.column,
+                                 .count    = part.count,
+                                 .position = part.sequence->position + part.offset});
+            }
+            stream->begin_pass(!verifying && !decoding_pass, spans);
+        }
         stage_inputs(parts, tokens);
         // Disk-resident experts need the host between a layer's routing and its experts, so their
         // passes stay eager, and so does a batch of several sequences. A verification of one
@@ -7638,13 +7655,16 @@ struct Executor::Impl {
         }
         // The decode graphs capture every column's DFlash2 features.
         capture = {.first = 0, .count = drafter ? static_cast<std::int32_t>(parts.size()) : 0};
+        decoding_pass = true;
         try {
             pass(parts, tokens, static_cast<std::uint32_t>(tokens.size()));
         } catch (...) {
-            capture = {};
+            capture       = {};
+            decoding_pass = false;
             throw;
         }
-        capture = {};
+        decoding_pass = false;
+        capture       = {};
         if (drafter) { dflash2_context(runs, features.p, 1); }
         if (mtp) { mtp_catch_up(committed); }
     }
@@ -7795,7 +7815,15 @@ struct Executor::Impl {
         for (const auto& [plan, moe] : expert_layers()) {
             widths.push_back(plan->moe.gate.pointers.size());
         }
-        stream->preload(read_expert_profile(path, model.info().artifact_id, widths));
+        // A profile recorded for another artifact (for example before a loop adapter was attached,
+        // which changes the artifact's identity) only loses the warm start; it must not stop the
+        // server from starting.
+        try {
+            stream->preload(read_expert_profile(path, model.info().artifact_id, widths));
+        } catch (const std::invalid_argument& error) {
+            std::fprintf(stderr, "[expert-stream] routing profile %s not used: %s\n", path.c_str(),
+                         error.what());
+        }
     }
 
     void grow_expert_cache(std::uint64_t keep) {

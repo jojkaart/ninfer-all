@@ -204,6 +204,9 @@ struct RamSlot {
     // Read by the CPU during the current call (ExpertStream::compute_cpu): outside RamTier::cold,
     // and neither moved nor dropped until the call's products are done.
     bool pinned         = false;
+    // The write-back on the copy stream that fills it (ExpertStream::reserve_promotions), until
+    // known to have landed; 0 for none.
+    std::uint64_t written = 0;
     std::byte* base     = nullptr;
 };
 
@@ -279,6 +282,38 @@ struct ExpertStream::Impl {
     // The decay of a use count per layer call: a count halves over `half_life` decode passes
     // (NINFER_EXPERT_HALF_LIFE, default 256).
     double half_life = 256.0;
+    // A CPU expert is promoted into a slot whose expert must be evicted only when its count is at
+    // least admit_factor times the victim's plus admit_margin (NINFER_EXPERT_ADMIT; 0 promotes
+    // every CPU expert). ExpertTier's rule, tuned upstream.
+    double admit_factor = 1.5;
+    double admit_margin = 2.0;
+    // How a prompt counts (NINFER_EXPERT_PROMPT_WEIGHT). The counts estimate decode demand, so a
+    // prompt adds what decoding it would add for its own sequence, and nothing else: its tokens
+    // in pseudo-passes of one sequence's decode pace, one use per expert routed to in a pass,
+    // decayed by the passes from it to the prompt's end. A long prompt so adds what a sequence
+    // that had been decoding all along holds, a short one less; the decay clock does not move,
+    // so other sequences' counts keep their weight. 1 counts that, a weight between scales it,
+    // 0 ignores prompts, negative counts one use for each expert routed to, as a decode call does.
+    double prompt_weight = 1.0;
+    // A sequence's decode pace: the positions a decode or verification pass advances it by.
+    double tokens_per_pass = 1.0;
+    // The current pass (begin_pass).
+    bool pass_prompt = false;
+    std::vector<ExpertStream::PassSpan> pass_spans;
+    // Each sequence's position at its last pass, for the pace.
+    std::map<std::uint32_t, std::uint32_t> last_position;
+    // What a sequence's prompt has added so far, by layer and expert, weighted at its last pass
+    // (`pass`), and the pass each expert was last counted in: later chunks decay it to their own
+    // end, and the difference goes into the counts. Dropped when the sequence decodes.
+    struct PromptCounts {
+        std::vector<std::vector<double>> added;
+        std::vector<std::vector<std::int64_t>> last;
+        std::vector<std::int64_t> pass;
+        std::uint64_t used = 0; // begin_pass serial, to drop the oldest
+    };
+    std::map<std::uint32_t, PromptCounts> prompt_counts;
+    std::uint64_t pass_serial = 0;
+    bool preloading = false; // preload() sets the counts from the profile itself
     double log_decay = 0.0;
     // A miss takes room from the other slot size only when its own victim's use count is more
     // than this many times the evicted experts' (NINFER_EXPERT_CONVERT_GAIN, default 2; 0 or less:
@@ -333,15 +368,35 @@ struct ExpertStream::Impl {
     // layer's next prepare() points its tables at the slot, behind the copies' end event; until
     // then the slot is pending and the RAM entry stays pinned. The decision to compute on the CPU
     // is thereby separate from the decision to make an expert resident.
+    // A copy (one without a source zeroes its target).
+    struct Copy {
+        void* target            = nullptr;
+        const std::byte* source = nullptr;
+        std::size_t bytes       = 0;
+    };
     struct Promotion {
         struct Item {
             std::int32_t expert = -1;
             std::uint32_t slot = 0, entry = 0;
         };
         std::vector<Item> items;
+        // The victims' copies into the RAM tier and the slots' tail zeroing, in order: they run
+        // on the copy stream ahead of the promotion copies, off the layer's critical path.
+        std::vector<Copy> writes;
+        std::uint64_t seq = 0; // the write-back's sequence number; 0 without writes
         std::uint64_t bytes = 0;
         cudaEvent_t start = nullptr, end = nullptr;
     };
+    // Write-backs started on a copy stream, oldest first, until known to have landed.
+    struct Writeback {
+        std::uint64_t seq = 0;
+        cudaEvent_t done  = nullptr;
+    };
+    std::deque<Writeback> writebacks;
+    std::vector<cudaEvent_t> spare_events;
+    std::uint64_t writeback_seq = 0, writeback_done = 0;
+    // The compute stream of the call being prepared: where copies touching the RAM tier queue.
+    cudaStream_t batch_stream = nullptr;
     bool promote = true;
     std::vector<Promotion> promotions;       // by layer
     std::vector<cudaStream_t> copy_streams;  // by rank, made on first use
@@ -354,13 +409,7 @@ struct ExpertStream::Impl {
     bool ram_checks = false; // NINFER_RAM_CHECK: verify the entries' layout after every change
     ReadPool reads{kReadThreads - 1, "expert stream"}; // the caller reads too
 
-    // The batch being staged in the current half: its reads, then the copies out of the half (a
-    // copy without a source zeroes its target).
-    struct Copy {
-        void* target            = nullptr;
-        const std::byte* source = nullptr;
-        std::size_t bytes       = 0;
-    };
+    // The batch being staged in the current half: its reads, then the copies out of the half.
 
     std::vector<Read> batch_reads;
     std::vector<Copy> batch_copies;
@@ -380,6 +429,10 @@ struct ExpertStream::Impl {
             convert_gain = std::atof(value);
         }
         if (!(half_life > 0.0)) { half_life = 256.0; }
+        if (const char* value = std::getenv("NINFER_EXPERT_ADMIT")) { admit_factor = std::atof(value); }
+        if (const char* value = std::getenv("NINFER_EXPERT_PROMPT_WEIGHT")) {
+            prompt_weight = std::atof(value);
+        }
         for (const auto& path : paths) { files.push_back(std::make_unique<File>(path)); }
         for (const auto& path : expert_mirror_files(paths, disk.mirror)) {
             mirror_files.push_back(std::make_unique<File>(path));
@@ -721,6 +774,96 @@ struct ExpertStream::Impl {
         score              = std::log(count + 1.0) - now;
     }
 
+    void begin_pass(bool prompt, std::span<const ExpertStream::PassSpan> spans) {
+        ++pass_serial;
+        pass_prompt = prompt;
+        pass_spans.assign(spans.begin(), spans.end());
+        for (const auto& span : spans) {
+            if (prompt) {
+                last_position[span.sequence] = span.position + std::uint32_t(span.count);
+                continue;
+            }
+            // A decode or verification pass: the sequence's prompt is over, and the positions it
+            // advanced by since its last pass give the pace.
+            prompt_counts.erase(span.sequence);
+            if (const auto it = last_position.find(span.sequence); it != last_position.end()) {
+                const std::int64_t moved = std::int64_t(span.position) - std::int64_t(it->second);
+                if (moved >= 1 && moved <= 16) { tokens_per_pass += 0.05 * (double(moved) - tokens_per_pass); }
+            }
+            last_position[span.sequence] = span.position;
+        }
+        // Prompts abandoned without decoding: keep the 16 most recently used.
+        while (prompt_counts.size() > 16) {
+            auto oldest = prompt_counts.begin();
+            for (auto it = prompt_counts.begin(); it != prompt_counts.end(); ++it) {
+                if (it->second.used < oldest->second.used) { oldest = it; }
+            }
+            prompt_counts.erase(oldest);
+        }
+    }
+
+    // A prompt pass's routes, for each sequence of the pass apart (see prompt_weight): its
+    // tokens fall in pseudo-passes by position, and its earlier chunks' uses decay to this chunk's
+    // last pass; what changes goes into the counts.
+    void count_prompt(std::size_t index, std::span<const std::int32_t> ids, std::size_t top) {
+        Layer& layer        = layers[index];
+        const auto experts  = static_cast<std::int32_t>(layer.slot_of.size());
+        const double pace   = std::max(tokens_per_pass, 1.0);
+        const double per_pass_decay = log_decay * double(std::max<std::size_t>(layers.size(), 1));
+        const double now    = double(call) * log_decay;
+        const std::size_t columns = ids.size() / top;
+        std::vector<double> change(std::size_t(experts), 0.0);
+        for (const auto& span : pass_spans) {
+            if (span.count <= 0 || std::size_t(span.column + span.count) > columns) { continue; }
+            PromptCounts& counts = prompt_counts[span.sequence];
+            counts.used          = pass_serial;
+            if (counts.added.size() != layers.size()) {
+                counts.added.assign(layers.size(), {});
+                counts.last.assign(layers.size(), {});
+                counts.pass.assign(layers.size(), -1);
+            }
+            auto& added = counts.added[index];
+            auto& last  = counts.last[index];
+            if (added.size() != std::size_t(experts)) {
+                added.assign(std::size_t(experts), 0.0);
+                last.assign(std::size_t(experts), -1);
+            }
+            const auto pass_of = [&](std::uint32_t position) {
+                return static_cast<std::int64_t>(double(position) / pace);
+            };
+            const std::int64_t end = pass_of(span.position + std::uint32_t(span.count) - 1);
+            // The earlier chunks' uses decay to this chunk's end.
+            if (counts.pass[index] >= 0 && end > counts.pass[index]) {
+                const double f = std::exp(per_pass_decay * double(end - counts.pass[index]));
+                for (std::int32_t e = 0; e < experts; ++e) {
+                    if (added[std::size_t(e)] == 0.0) { continue; }
+                    change[std::size_t(e)] += added[std::size_t(e)] * (f - 1.0);
+                    added[std::size_t(e)] *= f;
+                }
+            }
+            counts.pass[index] = std::max(counts.pass[index], end);
+            for (std::int32_t c = 0; c < span.count; ++c) {
+                const std::int64_t pass = pass_of(span.position + std::uint32_t(c));
+                const double w = std::exp(per_pass_decay * double(counts.pass[index] - pass));
+                const std::size_t row = std::size_t(span.column + c) * top;
+                for (std::size_t k = 0; k < top; ++k) {
+                    const std::int32_t e = ids[row + k];
+                    if (e < 0 || e >= experts || last[std::size_t(e)] == pass) { continue; }
+                    last[std::size_t(e)] = pass;
+                    added[std::size_t(e)] += w;
+                    change[std::size_t(e)] += w;
+                }
+            }
+        }
+        for (std::int32_t e = 0; e < experts; ++e) {
+            const double g = prompt_weight * change[std::size_t(e)];
+            if (g == 0.0) { continue; }
+            double& score      = layer.score[std::size_t(e)];
+            const double count = (std::isinf(score) ? 0.0 : std::exp(std::min(score + now, 700.0))) + g;
+            score = count > 1e-9 ? std::log(count) - now : -std::numeric_limits<double>::infinity();
+        }
+    }
+
     // A new slot of class `c` from the free bytes of an arena, or -1 when none has room.
     std::int64_t cut(Pool& pool, std::uint8_t c, std::size_t only_arena = SIZE_MAX) {
         const std::uint64_t bytes = pool.classes[c].bytes;
@@ -801,6 +944,8 @@ struct ExpertStream::Impl {
             cudaEventDestroy(promotion.start);
             cudaEventDestroy(promotion.end);
         }
+        for (const Writeback& w : writebacks) { cudaEventDestroy(w.done); }
+        for (cudaEvent_t event : spare_events) { cudaEventDestroy(event); }
         for (std::size_t rank = 0; rank < half_done.size(); ++rank) {
             for (auto& event : half_done[rank]) {
                 if (event == nullptr) { continue; }
@@ -838,8 +983,11 @@ struct ExpertStream::Impl {
         promotion_due.reset();
         for (Promotion& promotion : promotions) {
             promotion.items.clear();
+            promotion.writes.clear();
+            promotion.seq   = 0;
             promotion.bytes = 0;
         }
+        ram_settle(); // every copy stream is idle: all write-backs have landed
         for (auto& pool : pools) {
             for (Slot& slot : pool.slots) {
                 if (!slot.alive) { continue; }
@@ -1041,6 +1189,8 @@ struct ExpertStream::Impl {
         if (source.pinned) { throw std::logic_error("ram tier: an entry the CPU reads would move"); }
         RamSlot& target = tier.slots[to];
         Layer& owner    = layers[std::size_t(source.layer)];
+        ram_ready(from, batch_stream);
+        ram_ready(to, batch_stream);
         batch_copies.push_back(
             {target.base, source.base, static_cast<std::size_t>(owner.ram_entry_bytes)});
         target.layer  = source.layer;
@@ -1127,7 +1277,8 @@ struct ExpertStream::Impl {
     // bytes are copied from the slot into an entry, ahead of any copy that overwrites the slot.
     // When no entry is free, it takes the room of colder experts, or is dropped if it is the
     // coldest.
-    void ram_keep(std::int32_t layer_index, std::int32_t expert) {
+    // With `out`, the copy goes there instead of into the batch (see reserve_promotions).
+    void ram_keep(std::int32_t layer_index, std::int32_t expert, std::vector<Copy>* out = nullptr) {
         if (!ram) { return; }
         Layer& owner       = layers[std::size_t(layer_index)];
         const double score = owner.score[std::size_t(expert)];
@@ -1158,8 +1309,9 @@ struct ExpertStream::Impl {
             if (index < 0) { throw std::logic_error("ram tier: no entry after making room"); }
         }
         RamSlot& entry = tier.slots[std::size_t(index)];
+        if (out == nullptr) { ram_ready(static_cast<std::uint32_t>(index), batch_stream); }
         for (int k = 0; k < 3; ++k) {
-            batch_copies.push_back(
+            (out != nullptr ? *out : batch_copies).push_back(
                 {entry.base + owner.ram_offset[k],
                  static_cast<const std::byte*>(owner.mirror[k][std::size_t(expert)]),
                  static_cast<std::size_t>(owner.spec.experts[k][std::size_t(expert)].bytes)});
@@ -1231,9 +1383,9 @@ struct ExpertStream::Impl {
 
     // Zeroes the tail after a down of `bytes` written at `down` in `slot` where an earlier, larger
     // down (or another slot's bytes) may have left nonzero bytes.
-    void zero_tail(Slot& slot, std::byte* down, std::uint64_t bytes) {
+    void zero_tail(Slot& slot, std::byte* down, std::uint64_t bytes, std::vector<Copy>* out = nullptr) {
         if (slot.down_written > bytes) {
-            batch_copies.push_back(
+            (out != nullptr ? *out : batch_copies).push_back(
                 {down + bytes, nullptr,
                  static_cast<std::size_t>(std::min(slot.down_written - bytes, kTail))});
         }
@@ -1420,7 +1572,10 @@ struct ExpertStream::Impl {
 
     // A slot of class `c` for a missing expert of the current call: a released one, free bytes,
     // the class's CLOCK victim, or room the other class gives up when that is worth more.
-    std::size_t acquire(Pool& pool, std::uint8_t c) {
+    // With `admit` (an incoming expert's count), a slot whose expert would be evicted is taken only
+    // if the count beats the victim's by the admission rule; otherwise kNoSlot.
+    static constexpr std::size_t kNoSlot = SIZE_MAX;
+    std::size_t acquire(Pool& pool, std::uint8_t c, double admit = -1.0) {
         SlotClass& own = pool.classes[c];
         if (const std::int64_t index = cut(pool, c); index >= 0) { return std::size_t(index); }
         while (!own.empty.empty()) {
@@ -1439,6 +1594,11 @@ struct ExpertStream::Impl {
             }
         }
         const std::int64_t victim = clock_victim(pool, c);
+        if (admit >= 0.0 && admit_factor > 0.0 && victim >= 0 &&
+            admit < admit_factor * count_now(pool.slots[std::size_t(victim)]) + admit_margin) {
+            ++stats.promotions_refused;
+            return kNoSlot;
+        }
         if (pool.classes.size() > 1) {
             if (auto plan = plan_conversion(pool, c, victim)) { return convert(pool, c, *plan); }
         }
@@ -1477,7 +1637,9 @@ struct ExpertStream::Impl {
             out << "# preloaded " << stats.preloaded << "\n";
             out << "# cpu share " << (cpu_auto ? std::string("auto") : std::to_string(cpu_share))
                 << " experts " << stats.cpu_experts << " pairs " << stats.cpu_pairs << " promoted "
-                << stats.promotions << " cpu_us_per_expert " << cpu_seconds_per_expert * 1e6
+                << stats.promotions << " refused " << stats.promotions_refused
+                << " writeback_waits " << stats.writeback_waits
+                << " cpu_us_per_expert " << cpu_seconds_per_expert * 1e6
                 << " copy_us_per_2mb " << copy_seconds_per_byte * 2.0e6 * 1e6 << "\n";
             if (cpu_calls > 0) {
                 const double c = double(cpu_calls);
@@ -1544,27 +1706,37 @@ struct ExpertStream::Impl {
         estimate += 0.05 * (std::clamp(sample, estimate / 3.0, estimate * 3.0) - estimate);
     }
 
-    // A pending slot for each of the call's CPU experts, taken like a miss's (so their victims'
-    // copies to the RAM tier run on the compute stream first). Stops when every slot of the size
-    // is the current call's.
+    // A pending slot for each of the call's CPU experts, taken like a miss's. Their victims'
+    // copies to the RAM tier run on the copy stream ahead of the promotion copies, so the layer's
+    // kernels never wait for them; the entries they fill are marked until they land (ram_ready).
+    // Stops when every slot of the size is the current call's.
     void reserve_promotions(std::size_t index, Pool& pool) {
         Layer& layer         = layers[index];
         Promotion& promotion = promotions[index];
         for (CpuJob& job : cpu_jobs) {
             std::size_t s = 0;
             try {
-                s = acquire(pool, layer.cls);
+                // This call's use is counted after the products: one more than its count now.
+                s = acquire(pool, layer.cls, count_of(layer.score[std::size_t(job.expert)]) + 1.0);
             } catch (const std::runtime_error&) {
                 break;
             }
+            if (s == kNoSlot) { continue; } // not hot enough to evict for: the CPU serves it
             Slot& slot = pool.slots[s];
             if (slot.expert >= 0) {
-                ram_keep(slot.layer, slot.expert);
-                layers[std::size_t(slot.layer)].slot_of[std::size_t(slot.expert)] = -1;
+                Layer& owner = layers[std::size_t(slot.layer)];
+                const std::size_t before = promotion.writes.size();
+                ram_keep(slot.layer, slot.expert, &promotion.writes);
+                if (promotion.writes.size() > before) {
+                    if (promotion.seq == 0) { promotion.seq = ++writeback_seq; }
+                    tier.slots[std::size_t(owner.ram_of[std::size_t(slot.expert)])].written = promotion.seq;
+                }
+                owner.slot_of[std::size_t(slot.expert)] = -1;
                 ++evictions;
             }
             const auto& offset = pool.classes[slot.cls].offset;
-            zero_tail(slot, slot.base + offset[2], layer.spec.experts[2][job.expert].bytes);
+            zero_tail(slot, slot.base + offset[2], layer.spec.experts[2][job.expert].bytes,
+                      &promotion.writes);
             slot.layer      = static_cast<std::int32_t>(index);
             slot.expert     = job.expert;
             slot.call       = call;
@@ -1600,7 +1772,29 @@ struct ExpertStream::Impl {
         const cudaStream_t copies = copy_streams[rank];
         CUDA_CHECK(cudaEventRecord(compute_marks[rank], stream));
         CUDA_CHECK(cudaStreamWaitEvent(copies, compute_marks[rank], 0));
+        // The start covers the write-backs too: the copy rate is then what a copied miss costs,
+        // which evicts as well.
         CUDA_CHECK(cudaEventRecord(promotion.start, copies));
+        for (const Copy& copy : promotion.writes) {
+            if (copy.source == nullptr) {
+                CUDA_CHECK(cudaMemsetAsync(copy.target, 0, copy.bytes, copies));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(copy.target, copy.source, copy.bytes, cudaMemcpyDefault, copies));
+            }
+        }
+        promotion.writes.clear();
+        if (promotion.seq != 0) {
+            cudaEvent_t done = nullptr;
+            if (!spare_events.empty()) {
+                done = spare_events.back();
+                spare_events.pop_back();
+            } else {
+                CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(done, copies));
+            writebacks.push_back({promotion.seq, done});
+            promotion.seq = 0;
+        }
         for (const auto& item : promotion.items) {
             const Slot& slot     = pool.slots[item.slot];
             const RamSlot& entry = tier.slots[item.entry];
@@ -1682,6 +1876,7 @@ struct ExpertStream::Impl {
             CpuJob job;
             job.expert = expert;
             job.entry  = static_cast<std::uint32_t>(layer.ram_of[std::size_t(expert)]);
+            ram_ready(job.entry, nullptr);
             RamSlot& entry = tier.slots[job.entry];
             tier.cold[entry.cls].erase({entry.score, job.entry});
             entry.pinned = true;
@@ -1837,6 +2032,50 @@ struct ExpertStream::Impl {
         ram_check("cpu");
     }
 
+    // Forgets the write-backs that have landed.
+    void ram_settle() {
+        while (!writebacks.empty()) {
+            const cudaError_t state = cudaEventQuery(writebacks.front().done);
+            if (state == cudaErrorNotReady) {
+                (void)cudaGetLastError();
+                return;
+            }
+            CUDA_CHECK(state);
+            writeback_done = writebacks.front().seq;
+            spare_events.push_back(writebacks.front().done);
+            writebacks.pop_front();
+        }
+    }
+
+    // Entry `index` may be the target of a write-back still running on a copy stream: later work
+    // on `stream` (the host, when null) waits until it has landed. Rarely waits: a write-back
+    // takes a cold expert, which the next few calls seldom route to.
+    void ram_ready(std::uint32_t index, cudaStream_t stream) {
+        RamSlot& entry = tier.slots[index];
+        if (entry.written == 0) { return; }
+        if (entry.written > writeback_done) { ram_settle(); }
+        if (entry.written > writeback_done &&
+            (writebacks.empty() || writebacks.back().seq < entry.written)) {
+            start_due_promotion(); // reserved but not started yet
+        }
+        if (entry.written <= writeback_done || writebacks.empty() ||
+            writebacks.back().seq < entry.written) {
+            entry.written = 0; // landed, or dropped with its promotion
+            return;
+        }
+        for (const Writeback& w : writebacks) {
+            if (w.seq < entry.written) { continue; }
+            if (stream != nullptr) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, w.done, 0));
+            } else {
+                CUDA_CHECK(cudaEventSynchronize(w.done));
+                entry.written = 0;
+            }
+            ++stats.writeback_waits;
+            return;
+        }
+    }
+
     void start_due_promotion() {
         if (!promotion_due) { return; }
         const auto [index, stream] = *promotion_due;
@@ -1885,13 +2124,39 @@ struct ExpertStream::Impl {
             }
             for (std::size_t l = 0; l < layers.size(); ++l) {
                 if (by_layer[l].empty()) { continue; }
+                preloading = true;
                 prepare(l, by_layer[l], false, false);
+                preloading = false;
                 // The next call reuses the layer's pinned table staging.
                 RankBinding bind(device, layers[l].spec.rank);
                 CUDA_CHECK(cudaStreamSynchronize(layers[l].spec.stream));
             }
         }
         stats.preloaded = items.size();
+        // The profile's ranking becomes the counts: each layer's counts shared out as steady
+        // decoding would, where an expert used by every pass settles at 1 / (1 - decay per pass).
+        const double steady = 1.0 / (1.0 - std::exp(log_decay * double(std::max<std::size_t>(layers.size(), 1))));
+        for (std::size_t l = 0; l < layers.size() && l < counts.size(); ++l) {
+            Layer& layer = layers[l];
+            if (counts[l].size() != layer.slot_of.size()) { continue; }
+            double sum = 0.0;
+            for (const std::uint64_t c : counts[l]) { sum += double(c); }
+            if (!(sum > 0.0)) { continue; }
+            const double per_pass = double(std::max(layer.spec.top, 1)); // experts a pass routes to
+            const double now      = double(call) * log_decay;
+            for (std::size_t e = 0; e < counts[l].size(); ++e) {
+                const double count = steady * per_pass * double(counts[l][e]) / sum;
+                layer.score[e] = count > 0.0 ? std::log(count) - now : -std::numeric_limits<double>::infinity();
+            }
+        }
+        // The RAM tier's order is keyed by the scores the entries had: rekey it.
+        for (std::uint8_t c = 0; c < 2; ++c) { tier.cold[c].clear(); }
+        for (std::uint32_t i = 0; i < tier.slots.size(); ++i) {
+            RamSlot& entry = tier.slots[i];
+            if (!entry.alive || entry.layer < 0 || entry.pinned) { continue; }
+            entry.score = layers[std::size_t(entry.layer)].score[std::size_t(entry.expert)];
+            tier.cold[entry.cls].insert({entry.score, i});
+        }
     }
 
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const {
@@ -1906,6 +2171,7 @@ struct ExpertStream::Impl {
         start_due_promotion();
         Layer& layer = layers.at(index);
         Pool& pool   = pools.at(layer.pool);
+        batch_stream = layer.spec.stream;
         ++call;
         if (!cpu_jobs.empty()) { throw std::logic_error("expert stream: compute_cpu was not called"); }
         commit_promotion(index);
@@ -1918,6 +2184,13 @@ struct ExpertStream::Impl {
             if (id >= 0 && id < experts) { needed.push_back(id); }
         }
         std::sort(needed.begin(), needed.end());
+        // A wide (prompt) call counts each expert by the tokens that route to it, weighted, not
+        // once: otherwise a long prompt raises nearly every expert alike and flattens the counts.
+        // The MTP block's calls are draft steps, outside begin_pass's passes.
+        const std::size_t top = std::size_t(std::max(layer.spec.top, 1));
+        const bool wide = pass_prompt && !layer.spec.own_pool && layer.spec.top > 0 &&
+                          prompt_weight >= 0.0;
+        if (wide && !preloading) { count_prompt(index, ids, top); }
         needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
         if (const std::size_t most = capacity(pool, layer.cls); needed.size() > most) {
             throw std::runtime_error("expert stream: one layer routes to " +
@@ -1937,7 +2210,7 @@ struct ExpertStream::Impl {
                 resident.call       = call;
                 resident.referenced = true;
                 resident.released   = false;
-                count_use(resident);
+                if (!wide && !preloading) { count_use(resident); }
             } else {
                 missing.push_back(expert);
             }
@@ -1985,6 +2258,7 @@ struct ExpertStream::Impl {
                     std::byte* target              = base + offset[k];
                     if (kept >= 0) {
                         // Kept in the RAM tier since it left a slot: it crosses the bus from there.
+                        if (k == 0) { ram_ready(static_cast<std::uint32_t>(kept), stream); }
                         batch_copies.push_back(
                             {target, tier.slots[std::size_t(kept)].base + layer.ram_offset[k],
                              static_cast<std::size_t>(location.bytes)});
@@ -2042,7 +2316,7 @@ struct ExpertStream::Impl {
                 slot.call             = call;
                 slot.referenced       = true;
                 slot.released         = false;
-                count_use(slot);
+                if (!wide && !preloading) { count_use(slot); }
                 layer.slot_of[expert] = static_cast<std::int32_t>(s);
             }
             if (promote) { reserve_promotions(index, pool); }
@@ -2075,6 +2349,10 @@ ExpertStream::ExpertStream(DeviceContext& device, const std::vector<std::filesys
     : impl_(std::make_unique<Impl>(device, files, std::move(layers), bytes_by_rank, grows, disk)) {}
 
 ExpertStream::~ExpertStream() = default;
+
+void ExpertStream::begin_pass(bool prompt, std::span<const PassSpan> spans) {
+    impl_->begin_pass(prompt, spans);
+}
 
 void ExpertStream::prepare(std::size_t layer, std::span<const std::int32_t> ids,
                            bool release_others, bool cpu) {
