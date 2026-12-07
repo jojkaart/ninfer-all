@@ -48,6 +48,10 @@ struct ServeOptions {
     // Empty => no admin route is registered.
     std::string admin_token;
     std::optional<std::string> model_id_override; // unset => artifact metadata.name
+    // --model-alias: extra public names that requests may use for the single loaded model, so
+    // clients configured for another server's model id keep working. Router mode sets aliases
+    // per model in --models-preset instead.
+    std::vector<std::string> model_aliases;
     std::string request_log_jsonl;                // empty => structured request logging disabled
     // --request-log-max-mib: rotate the request log at this size (0 keeps one unbounded file),
     // keeping --request-log-keep rotated copies.

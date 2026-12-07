@@ -730,6 +730,18 @@ int main() {
                   resolve_public_model_id(model_alias, "artifact-model") == "deployment-alias",
               "explicit model id did not override the artifact identity");
 
+    failures += check(defaults.model_aliases.empty(), "model aliases are configured by default");
+    const ServeOptions extra_names = parse({"ninfer-serve", "model.ninfer", "--model-alias",
+                                            "qwen/qwen3.8-27b,old-name", "--model-alias", "third"});
+    failures += check(extra_names.model_aliases ==
+                          std::vector<std::string>{"qwen/qwen3.8-27b", "old-name", "third"},
+                      "--model-alias did not collect comma-separated and repeated aliases");
+    bool empty_alias_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--model-alias", "a,,b"});
+    } catch (const std::invalid_argument&) { empty_alias_rejected = true; }
+    failures += check(empty_alias_rejected, "--model-alias accepted an empty alias");
+
     const ServeOptions context_cost =
         parse({"ninfer-serve", "model.ninfer", "--context-cost-presets", "local-costs.json"});
     failures += check(context_cost.context_cost_presets == "local-costs.json",

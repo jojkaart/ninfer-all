@@ -244,6 +244,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                context with one lane)\n"
            "  --model-id ID                 public model name instead of the artifact's\n"
            "                                metadata.name\n"
+           "  --model-alias A[,B,...]       extra names requests may use for the model and\n"
+           "                                that /v1/models lists; repeatable\n"
            "  --chat-template FILE          replace the artifact's chat template at startup\n"
            "  --device N                    CUDA device index (default 0)\n"
            "  --devices A,B,...             one pipeline stage per listed device, 2..8;\n"
@@ -871,6 +873,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.model_id_override = require_value("--model-id");
             if (options.model_id_override->empty()) {
                 throw std::invalid_argument("--model-id must not be empty");
+            }
+            continue;
+        }
+        if (arg == "--model-alias") {
+            const std::string value = require_value("--model-alias");
+            std::size_t start = 0;
+            while (start <= value.size()) {
+                const std::size_t end  = std::min(value.find(',', start), value.size());
+                const std::string name = value.substr(start, end - start);
+                if (name.empty()) { throw std::invalid_argument("--model-alias names an empty alias"); }
+                options.model_aliases.push_back(name);
+                start = end + 1;
             }
             continue;
         }

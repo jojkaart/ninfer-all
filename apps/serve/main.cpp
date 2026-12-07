@@ -377,6 +377,7 @@ int main(int argc, char** argv) {
             definitions.push_back(
                 ninfer::serve::ModelDefinition{.id = ninfer::serve::resolve_public_model_id(
                                                    options, first->load_summary().model_name),
+                                               .aliases         = options.model_aliases,
                                                .options         = options,
                                                .arguments       = options.effective_arguments,
                                                .load_on_startup = true});

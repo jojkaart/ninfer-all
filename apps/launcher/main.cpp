@@ -111,7 +111,7 @@ bool takes_text(std::string_view arg) {
     return arg == "--prompt" || arg == "--system" || arg == "--chat-template" ||
            arg == "--prompt-file" || arg == "--system-file" || arg == "--messages" ||
            arg == "--stop" || arg == "--reasoning-stop" || arg == "--model-id" ||
-           arg == "--api-key" || arg == "--host" || arg == "--device-profile-path" ||
+           arg == "--model-alias" || arg == "--api-key" || arg == "--host" || arg == "--device-profile-path" ||
            arg == "--context-cost-presets" || arg == "--prefix-cache-file" ||
            arg == "--disk-kv-path" || arg == "--request-log-jsonl" ||
            arg == "--thinking-budget-message" || arg == "--slot-save-path" ||

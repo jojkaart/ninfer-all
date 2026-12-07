@@ -329,13 +329,29 @@ Json model_json(const ModelDescription& model, std::int64_t created) {
 
 } // namespace
 
+// Some clients check that their configured id is listed before they send a request, so each
+// alias is also listed as its own entry, a copy of the model's that names the real id.
+static void append_model_entries(Json& data, const ModelDescription& model, std::int64_t created) {
+    const Json entry = model_json(model, created);
+    data.push_back(entry);
+    for (const std::string& alias : model.aliases) {
+        Json copy        = entry;
+        copy["id"]       = alias;
+        copy["alias_of"] = model.id;
+        copy.erase("aliases");
+        data.push_back(std::move(copy));
+    }
+}
+
 std::string make_models_list(const ModelDescription& model, std::int64_t created) {
-    return Json{{"object", "list"}, {"data", Json::array({model_json(model, created)})}}.dump();
+    Json data = Json::array();
+    append_model_entries(data, model, created);
+    return Json{{"object", "list"}, {"data", std::move(data)}}.dump();
 }
 
 std::string make_models_list(const std::vector<ModelDescription>& models, std::int64_t created) {
     Json data = Json::array();
-    for (const ModelDescription& model : models) { data.push_back(model_json(model, created)); }
+    for (const ModelDescription& model : models) { append_model_entries(data, model, created); }
     return Json{{"object", "list"}, {"data", std::move(data)}}.dump();
 }
 
