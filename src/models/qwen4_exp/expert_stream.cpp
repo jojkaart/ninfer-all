@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <set>
 #include <cmath>
@@ -258,6 +259,8 @@ struct ExpertStream::Impl {
         std::uint8_t ram_cls = 0;
         std::array<std::uint64_t, 3> ram_offset{};
         std::uint64_t ram_entry_bytes = 0;
+        // Each expert's lent slot (Impl::LentSlot) or -1: a copy of its RAM entry in the workspace.
+        std::vector<std::int32_t> lent_of;
     };
 
     DeviceContext& device;
@@ -426,6 +429,57 @@ struct ExpertStream::Impl {
         std::vector<Copy> copies;
         std::atomic<std::size_t> left{0}; // reads not finished
     } ssd_job;
+    // Workspace lending (ExpertStream::set_lendable). Between prompts the workspace that only
+    // prompt passes reach holds copies of the hottest experts held in the RAM tier, cut into the
+    // pool's slot sizes in the proportion of its slots. A copy serves its expert's routes as a
+    // resident slot does, and its RAM entry stays, so a prompt pass takes the workspace back by
+    // forgetting the copies. They are copied on a stream of their own, so the promotions' copies
+    // never queue behind them.
+    struct LentSlot {
+        std::int32_t layer = -1, expert = -1;
+        std::uint8_t cls   = 0;
+        std::byte* base    = nullptr;
+        double key         = -std::numeric_limits<double>::infinity(); // in lent_cold while ready
+        std::uint64_t fill = 0; // the fill that copies its expert in, until known landed
+        std::uint64_t down_written = 0; // as Slot's
+    };
+    struct LentFill {
+        std::uint64_t seq = 0;
+        cudaEvent_t done  = nullptr;
+        std::vector<std::uint32_t> slots;
+    };
+    std::vector<LentSlot> lent_slots;
+    std::array<std::vector<std::uint32_t>, 2> lent_free;
+    // Each size's ready copies, coldest first, keyed by their experts' scores at their last use.
+    std::array<std::set<std::pair<double, std::uint32_t>>, 2> lent_cold;
+    std::deque<LentFill> lent_fills;
+    std::uint64_t lent_seq = 0;
+    // A decode call's misses held in the RAM tier: the next call copies the hottest of those still
+    // there into lent slots.
+    std::vector<std::pair<std::int32_t, std::int32_t>> lent_wanted;
+    // When the RAM tier holds too few experts to fill the lent slots, the hottest experts only in
+    // the files fill the rest: the SSD prefetch's reader threads read a buffer half of them at a
+    // time into its buffer (idle between prompts), and their copies go on the lent stream once
+    // the reads finish. The files keep every expert, so these copies need no RAM entry either.
+    struct LentSsd {
+        bool active = false; // reads started, copies not queued yet
+        std::size_t half = 0;
+        std::vector<std::pair<std::int32_t, std::int32_t>> queue; // hottest first
+        std::size_t next = 0;
+        std::vector<Read> reads;
+        struct Item {
+            std::int32_t layer = -1, expert = -1;
+            std::uint32_t slot = 0;
+            std::byte* source  = nullptr;
+        };
+        std::vector<Item> items;
+        std::atomic<std::size_t> left{0};
+    } lent_ssd;
+    std::size_t lent_pool = 0, lent_rank = 0;
+    bool lendable = false, lent_active = false;
+    cudaStream_t lent_stream = nullptr, lent_compute = nullptr;
+    cudaEvent_t lent_mark = nullptr;
+    std::function<void(bool)> lent_notify;
     // While reserve_promotions() or prefetch_next() collects write-backs for the copy stream: the
     // list and its sequence number. Those copies run only once the batch has been sent, so a tier
     // change that goes into the batch first moves them into it (demote_reserved), in order.
@@ -519,6 +573,7 @@ struct ExpertStream::Impl {
             Layer layer;
             const std::size_t experts = spec.experts[0].size();
             layer.slot_of.assign(experts, -1);
+            layer.lent_of.assign(experts, -1);
             for (auto& mirror : layer.mirror) { mirror.assign(experts, nullptr); }
             layer.table_staging = std::make_unique<PinnedHostBuffer>(3 * experts * sizeof(void*));
             layer.spec          = std::move(spec);
@@ -867,6 +922,11 @@ struct ExpertStream::Impl {
     }
 
     void begin_pass(bool prompt, std::span<const ExpertStream::PassSpan> spans) {
+        if (prompt) {
+            lent_reclaim();
+        } else {
+            lend();
+        }
         ++pass_serial;
         pass_prompt = prompt;
         pass_spans.assign(spans.begin(), spans.end());
@@ -1022,6 +1082,18 @@ struct ExpertStream::Impl {
     }
 
     ~Impl() {
+        if (lent_ssd.active) {
+            try {
+                ssd_reads->finish();
+            } catch (...) {}
+        }
+        if (lent_stream != nullptr) {
+            RankBinding bind(device, lent_rank);
+            cudaStreamSynchronize(lent_stream);
+            cudaStreamDestroy(lent_stream);
+            cudaEventDestroy(lent_mark);
+            for (const LentFill& fill : lent_fills) { cudaEventDestroy(fill.done); }
+        }
         if (ssd_job.active) {
             try {
                 ssd_reads->finish();
@@ -1074,6 +1146,24 @@ struct ExpertStream::Impl {
     // given, and the slots do not record which. Later calls read what they route to again. The
     // half being filled keeps its cursor, so no staged byte a queued copy still reads is reused.
     void forget_residents() {
+        lent_ssd_abandon();
+        // The lent copies' RAM entries are forgotten below; the workspace stays lent, empty.
+        if (lent_active) {
+            RankBinding bind(device, lent_rank);
+            cudaStreamSynchronize(lent_stream);
+            for (const LentFill& fill : lent_fills) { spare_events.push_back(fill.done); }
+            lent_fills.clear();
+            lent_wanted.clear();
+            for (auto& cold : lent_cold) { cold.clear(); }
+            for (auto& free : lent_free) { free.clear(); }
+            for (std::size_t s = lent_slots.size(); s-- > 0;) {
+                LentSlot& slot = lent_slots[s];
+                if (slot.expert >= 0) { layers[std::size_t(slot.layer)].lent_of[std::size_t(slot.expert)] = -1; }
+                slot.layer = slot.expert = -1;
+                slot.fill  = 0;
+                lent_free[slot.cls].push_back(static_cast<std::uint32_t>(s));
+            }
+        }
         // The SSD prefetch's reads fill a buffer whose copies are never queued now.
         if (ssd_job.active) {
             ssd_job.active = false;
@@ -1780,6 +1870,8 @@ struct ExpertStream::Impl {
             out << "# preloaded " << stats.preloaded << " prefetched " << stats.prefetched
                 << " of them from the files " << stats.prefetched_ssd << " skipped "
                 << stats.prefetch_ssd_skipped << "\n";
+            out << "# lent slots " << stats.lent_slots << " hits " << stats.lent_hits << " fills "
+                << stats.lent_fills << " active " << lent_active << "\n";
             out << "# cpu share " << (cpu_auto ? std::string("auto") : std::to_string(cpu_share))
                 << " experts " << stats.cpu_experts << " pairs " << stats.cpu_pairs << " promoted "
                 << stats.promotions << " refused " << stats.promotions_refused
@@ -1953,6 +2045,499 @@ struct ExpertStream::Impl {
             }
         }
         CUDA_CHECK(cudaEventRecord(promotion.end, copies));
+    }
+
+    // ---- Workspace lending -------------------------------------------------------------
+
+    void set_lendable(std::size_t rank, std::span<const std::pair<void*, std::uint64_t>> regions,
+                      std::function<void(bool)> notify) {
+        if (lendable || !ram || regions.empty()) { return; }
+        std::size_t found = pools.size();
+        for (std::size_t p = 0; p < pools.size(); ++p) {
+            if (pools[p].rank == rank && !pools[p].own) { found = p; }
+        }
+        if (found == pools.size()) { return; }
+        lent_pool = found;
+        lent_rank = rank;
+        const Pool& pool = pools[found];
+        // Each size gets the share of the room its slots have of the pool, cut from the regions
+        // in turn.
+        std::uint64_t room = 0;
+        for (const auto& [base, bytes] : regions) { room += bytes; }
+        std::array<double, 2> weight{};
+        double total = 0.0;
+        for (std::size_t c = 0; c < pool.classes.size(); ++c) {
+            weight[c] = double(pool.classes[c].count) * double(pool.classes[c].bytes);
+            total += weight[c];
+        }
+        std::size_t region = 0;
+        std::byte* at      = nullptr;
+        std::byte* end     = nullptr;
+        const auto next_region = [&] {
+            if (region >= regions.size()) { return false; }
+            const auto [base, bytes] = regions[region++];
+            at  = reinterpret_cast<std::byte*>(aligned(reinterpret_cast<std::uintptr_t>(base)));
+            end = static_cast<std::byte*>(base) + bytes;
+            return true;
+        };
+        next_region();
+        for (std::size_t c = 0; c < pool.classes.size(); ++c) {
+            const SlotClass& cls      = pool.classes[c];
+            const std::uint64_t share = total > 0.0
+                ? static_cast<std::uint64_t>(double(room) * weight[c] / total)
+                : room / pool.classes.size();
+            const std::uint64_t size = aligned(cls.bytes);
+            for (std::uint64_t n = share / size; n > 0;) {
+                if (at == nullptr || at + size > end) {
+                    if (!next_region()) { break; }
+                    continue;
+                }
+                LentSlot slot;
+                slot.cls          = static_cast<std::uint8_t>(c);
+                slot.base         = at;
+                slot.down_written = cls.bytes - cls.offset[2];
+                lent_slots.push_back(slot);
+                at += size;
+                --n;
+            }
+        }
+        if (lent_slots.empty()) { return; }
+        for (const Layer& layer : layers) {
+            if (layer.pool == found) { lent_compute = layer.spec.stream; }
+        }
+        RankBinding bind(device, rank);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&lent_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&lent_mark, cudaEventDisableTiming));
+        lent_notify      = std::move(notify);
+        lendable         = true;
+        stats.lent_slots = lent_slots.size();
+    }
+
+    [[nodiscard]] bool lent_eligible(std::size_t index) const {
+        const Layer& layer = layers[index];
+        return lendable && !layer.spec.own_pool && layer.pool == lent_pool &&
+               layer.spec.rank == lent_rank;
+    }
+
+    // The first decode pass after a prompt: the region starts holding the hottest experts held in
+    // the RAM tier, copied behind the prompt's kernels, which used it last.
+    void lend() {
+        if (!lendable || lent_active) { return; }
+        lent_active = true;
+        for (auto& free : lent_free) { free.clear(); }
+        for (std::size_t s = lent_slots.size(); s-- > 0;) {
+            LentSlot& slot    = lent_slots[s];
+            const SlotClass& cls = pools[lent_pool].classes[slot.cls];
+            slot.layer = slot.expert = -1;
+            slot.fill         = 0;
+            slot.down_written = cls.bytes - cls.offset[2]; // the prompt wrote over it
+            lent_free[slot.cls].push_back(static_cast<std::uint32_t>(s));
+        }
+        if (lent_notify) { lent_notify(true); }
+        std::vector<std::pair<double, std::pair<std::int32_t, std::int32_t>>> held;
+        for (std::size_t c = 0; c < tier.classes; ++c) {
+            for (const auto& [score, index] : tier.cold[c]) {
+                const RamSlot& entry = tier.slots[index];
+                if (entry.layer >= 0 && lent_eligible(std::size_t(entry.layer))) {
+                    held.push_back({score, {entry.layer, entry.expert}});
+                }
+            }
+        }
+        std::sort(held.begin(), held.end(), std::greater<>());
+        std::vector<std::pair<std::int32_t, std::int32_t>> wanted;
+        wanted.reserve(held.size());
+        for (const auto& item : held) { wanted.push_back(item.second); }
+        lent_fill(wanted, false);
+        // The rest from the files, hottest first.
+        lent_ssd.queue.clear();
+        lent_ssd.next = 0;
+        if (ssd_half_bytes == 0 || !windows.empty() ||
+            (lent_free[0].empty() && lent_free[1].empty())) {
+            return;
+        }
+        std::vector<std::pair<double, std::pair<std::int32_t, std::int32_t>>> files_only;
+        for (std::size_t l = 0; l < layers.size(); ++l) {
+            if (!lent_eligible(l)) { continue; }
+            const Layer& layer = layers[l];
+            for (std::size_t e = 0; e < layer.slot_of.size(); ++e) {
+                if (layer.slot_of[e] < 0 && layer.ram_of[e] < 0 && layer.lent_of[e] < 0 &&
+                    std::isfinite(layer.score[e]) && layer.spec.experts[0][e].pinned == nullptr) {
+                    files_only.push_back({layer.score[e], {std::int32_t(l), std::int32_t(e)}});
+                }
+            }
+        }
+        std::sort(files_only.begin(), files_only.end(), std::greater<>());
+        for (const auto& item : files_only) { lent_ssd.queue.push_back(item.second); }
+        lent_ssd_step();
+    }
+
+    void ssd_ensure() {
+        if (ssd_buffer) { return; }
+        ssd_buffer = std::make_unique<PinnedHostBuffer>(2 * ssd_half_bytes);
+        ssd_reads  = std::make_unique<ReadPool>(kSsdReadThreads, "expert prefetch");
+        for (auto& event : ssd_half_done) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+    }
+
+    // Moves the SSD fill along without waiting: reads that have finished get their copies queued,
+    // and the next buffer half's worth of the queue starts reading.
+    void lent_ssd_step() {
+        if (!lent_active) { return; }
+        if (lent_ssd.active) {
+            if (lent_ssd.left.load(std::memory_order_acquire) != 0) { return; }
+            lent_ssd.active = false;
+            bool failed     = false;
+            try {
+                ssd_reads->finish();
+            } catch (const FileReadError& error) {
+                std::fprintf(stderr, "[expert-stream] lent fill read failed: %s\n", error.what());
+                failed = true;
+            }
+            RankBinding bind(device, lent_rank);
+            const Pool& pool = pools[lent_pool];
+            LentFill fill;
+            fill.seq    = lent_seq + 1;
+            bool marked = false;
+            for (const auto& item : lent_ssd.items) {
+                Layer& layer      = layers[std::size_t(item.layer)];
+                const auto expert = std::size_t(item.expert);
+                LentSlot& slot    = lent_slots[item.slot];
+                // Loaded into a device slot meanwhile, or the read failed: the slot goes back.
+                if (failed || layer.slot_of[expert] >= 0 || layer.lent_of[expert] >= 0) {
+                    lent_free[slot.cls].push_back(item.slot);
+                    continue;
+                }
+                if (!marked) {
+                    CUDA_CHECK(cudaEventRecord(lent_mark, lent_compute));
+                    CUDA_CHECK(cudaStreamWaitEvent(lent_stream, lent_mark, 0));
+                    marked = true;
+                }
+                const SlotClass& cls = pool.classes[slot.cls];
+                std::uint64_t at     = 0;
+                for (int k = 0; k < 3; ++k) {
+                    const std::uint64_t bytes = layer.spec.experts[k][expert].bytes;
+                    CUDA_CHECK(cudaMemcpyAsync(slot.base + cls.offset[k], item.source + at,
+                                               static_cast<std::size_t>(bytes),
+                                               cudaMemcpyHostToDevice, lent_stream));
+                    at += aligned(bytes);
+                }
+                const std::uint64_t down = layer.spec.experts[2][expert].bytes;
+                if (slot.down_written > down) {
+                    CUDA_CHECK(cudaMemsetAsync(slot.base + cls.offset[2] + down, 0,
+                                               static_cast<std::size_t>(std::min(slot.down_written - down, kTail)),
+                                               lent_stream));
+                }
+                slot.down_written     = std::max(slot.down_written, down);
+                slot.layer            = item.layer;
+                slot.expert           = item.expert;
+                slot.fill             = fill.seq;
+                layer.lent_of[expert] = static_cast<std::int32_t>(item.slot);
+                fill.slots.push_back(item.slot);
+                ++stats.lent_fills;
+            }
+            lent_ssd.items.clear();
+            lent_ssd.reads.clear();
+            CUDA_CHECK(cudaEventRecord(ssd_half_done[lent_ssd.half], lent_stream));
+            if (!fill.slots.empty()) {
+                lent_seq = fill.seq;
+                if (!spare_events.empty()) {
+                    fill.done = spare_events.back();
+                    spare_events.pop_back();
+                } else {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&fill.done, cudaEventDisableTiming));
+                }
+                CUDA_CHECK(cudaEventRecord(fill.done, lent_stream));
+                lent_fills.push_back(std::move(fill));
+            }
+        }
+        if (lent_ssd.next >= lent_ssd.queue.size() || ssd_job.active ||
+            (lent_free[0].empty() && lent_free[1].empty())) {
+            return;
+        }
+        ssd_ensure();
+        RankBinding bind(device, lent_rank);
+        const std::size_t half = ssd_half;
+        const cudaError_t done = cudaEventQuery(ssd_half_done[half]);
+        if (done == cudaErrorNotReady) {
+            (void)cudaGetLastError();
+            return; // its copies are still running: next time
+        }
+        CUDA_CHECK(done);
+        ssd_half        = 1 - ssd_half;
+        lent_ssd.half   = half;
+        std::byte* base = static_cast<std::byte*>(ssd_buffer->data()) + half * ssd_half_bytes;
+        std::uint64_t used = 0;
+        while (lent_ssd.next < lent_ssd.queue.size()) {
+            const auto [l, e]  = lent_ssd.queue[lent_ssd.next];
+            const Layer& layer = layers[std::size_t(l)];
+            const auto expert  = std::size_t(e);
+            if (layer.slot_of[expert] >= 0 || layer.ram_of[expert] >= 0 || layer.lent_of[expert] >= 0) {
+                ++lent_ssd.next;
+                continue;
+            }
+            std::uint64_t bytes = 0;
+            for (int k = 0; k < 3; ++k) { bytes += aligned(layer.spec.experts[k][expert].bytes); }
+            if (used + bytes > ssd_half_bytes) { break; }
+            auto& free = lent_free[layer.cls];
+            if (free.empty()) {
+                ++lent_ssd.next; // its size is full; the other may not be
+                continue;
+            }
+            ++lent_ssd.next;
+            const std::uint32_t s = free.back();
+            free.pop_back();
+            std::byte* source = base + used;
+            std::uint64_t at  = 0;
+            for (int k = 0; k < 3; ++k) {
+                const ExpertLocation& location = layer.spec.experts[k][expert];
+                std::uint64_t run_at           = 0;
+                for (const auto& run : location.runs) {
+                    if (run.bytes == 0) { continue; }
+                    const auto& copies = mirror_files.empty() || expert_mirror_copy(run.offset) == 0
+                                             ? files
+                                             : mirror_files;
+                    lent_ssd.reads.push_back({copies.at(run.file).get(), run.offset,
+                                              source + at + run_at,
+                                              static_cast<std::size_t>(run.bytes)});
+                    run_at += run.bytes;
+                }
+                stats.read_bytes += location.bytes;
+                at += aligned(location.bytes);
+            }
+            lent_ssd.items.push_back({l, e, s, source});
+            used += bytes;
+        }
+        if (lent_ssd.reads.empty()) {
+            lent_ssd.items.clear();
+            return;
+        }
+        lent_ssd.active = true;
+        lent_ssd.left.store(lent_ssd.reads.size(), std::memory_order_relaxed);
+        ssd_reads->start(lent_ssd.reads.size(), [this](std::size_t i) {
+            const Read& read = lent_ssd.reads[i];
+            read.file->read(read.offset, read.destination, read.bytes);
+            lent_ssd.left.fetch_sub(1, std::memory_order_release);
+        });
+    }
+
+    // Stops the SSD fill: its reads finish, and their slots stay free.
+    void lent_ssd_abandon() {
+        lent_ssd.queue.clear();
+        lent_ssd.next = 0;
+        if (!lent_ssd.active) { return; }
+        lent_ssd.active = false;
+        try {
+            ssd_reads->finish();
+        } catch (...) {}
+        for (const auto& item : lent_ssd.items) { lent_free[lent_slots[item.slot].cls].push_back(item.slot); }
+        lent_ssd.items.clear();
+        lent_ssd.reads.clear();
+    }
+
+    // Copies `wanted` (layer, expert) into lent slots on the lent stream, in order, behind the work
+    // queued on the compute stream so far: the kernels that read the slots' earlier copies. With
+    // `replace`, a size without a free slot gives up its coldest copy for a hotter expert. Each
+    // kLentBatch copies end in an event of their own, so a route that needs a copy still in flight
+    // waits for its batch, not for the whole fill.
+    static constexpr std::size_t kLentBatch = 32;
+    void lent_fill(std::span<const std::pair<std::int32_t, std::int32_t>> wanted, bool replace) {
+        if (wanted.empty()) { return; }
+        RankBinding bind(device, lent_rank);
+        const Pool& pool = pools[lent_pool];
+        LentFill fill;
+        fill.seq    = lent_seq + 1;
+        bool marked = false;
+        const auto close = [&] {
+            lent_seq = fill.seq;
+            if (!spare_events.empty()) {
+                fill.done = spare_events.back();
+                spare_events.pop_back();
+            } else {
+                CUDA_CHECK(cudaEventCreateWithFlags(&fill.done, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(fill.done, lent_stream));
+            lent_fills.push_back(std::move(fill));
+            fill       = LentFill{};
+            fill.seq   = lent_seq + 1;
+        };
+        for (const auto& [l, e] : wanted) {
+            Layer& layer = layers[std::size_t(l)];
+            const auto expert = std::size_t(e);
+            if (layer.slot_of[expert] >= 0 || layer.lent_of[expert] >= 0) { continue; }
+            const std::int32_t held = layer.ram_of[expert];
+            if (held < 0 || ram_protected == held) { continue; }
+            RamSlot& entry = tier.slots[std::size_t(held)];
+            if (entry.pinned) { continue; }
+            const std::uint8_t c = layer.cls;
+            if (lent_free[c].empty()) {
+                if (!replace || lent_cold[c].empty() ||
+                    lent_cold[c].begin()->first >= layer.score[expert]) {
+                    continue;
+                }
+                lent_drop(lent_cold[c].begin()->second);
+            }
+            const std::uint32_t s = lent_free[c].back();
+            lent_free[c].pop_back();
+            if (!marked) {
+                CUDA_CHECK(cudaEventRecord(lent_mark, lent_compute));
+                CUDA_CHECK(cudaStreamWaitEvent(lent_stream, lent_mark, 0));
+                marked = true;
+            }
+            ram_ready(static_cast<std::uint32_t>(held), lent_stream);
+            // Pinned while the copy reads it: neither moved nor dropped.
+            tier.cold[entry.cls].erase({entry.score, static_cast<std::uint32_t>(held)});
+            entry.pinned         = true;
+            LentSlot& slot       = lent_slots[s];
+            const SlotClass& cls = pool.classes[slot.cls];
+            for (int k = 0; k < 3; ++k) {
+                CUDA_CHECK(cudaMemcpyAsync(slot.base + cls.offset[k], entry.base + layer.ram_offset[k],
+                                           static_cast<std::size_t>(layer.spec.experts[k][expert].bytes),
+                                           cudaMemcpyHostToDevice, lent_stream));
+            }
+            const std::uint64_t down = layer.spec.experts[2][expert].bytes;
+            if (slot.down_written > down) {
+                CUDA_CHECK(cudaMemsetAsync(slot.base + cls.offset[2] + down, 0,
+                                           static_cast<std::size_t>(std::min(slot.down_written - down, kTail)),
+                                           lent_stream));
+            }
+            slot.down_written = std::max(slot.down_written, down);
+            slot.layer        = l;
+            slot.expert       = e;
+            slot.fill         = fill.seq;
+            layer.lent_of[expert] = static_cast<std::int32_t>(s);
+            fill.slots.push_back(s);
+            ++stats.lent_fills;
+            if (fill.slots.size() == kLentBatch) { close(); }
+        }
+        if (!fill.slots.empty()) { close(); }
+    }
+
+    // Lent slot `s`'s copy has landed (or the compute stream waits for it): its entry is free to
+    // move again, and its layer's tables point at it.
+    void lent_ready(std::uint32_t s) {
+        LentSlot& slot = lent_slots[s];
+        Layer& layer   = layers[std::size_t(slot.layer)];
+        const auto expert = std::size_t(slot.expert);
+        slot.fill = 0;
+        if (const std::int32_t held = layer.ram_of[expert]; held >= 0) {
+            RamSlot& entry = tier.slots[std::size_t(held)];
+            entry.pinned   = false;
+            tier.cold[entry.cls].insert({entry.score, static_cast<std::uint32_t>(held)});
+        }
+        const SlotClass& cls = pools[lent_pool].classes[slot.cls];
+        for (int k = 0; k < 3; ++k) { layer.mirror[k][expert] = slot.base + cls.offset[k]; }
+        layer.dirty = true;
+        slot.key    = layer.score[expert];
+        lent_cold[slot.cls].insert({slot.key, s});
+    }
+
+    // The fills known to have landed become ready.
+    void lent_settle() {
+        if (lent_fills.empty()) { return; }
+        RankBinding bind(device, lent_rank);
+        while (!lent_fills.empty()) {
+            LentFill& fill         = lent_fills.front();
+            const cudaError_t done = cudaEventQuery(fill.done);
+            if (done == cudaErrorNotReady) {
+                (void)cudaGetLastError();
+                break;
+            }
+            CUDA_CHECK(done);
+            for (const std::uint32_t s : fill.slots) {
+                if (lent_slots[s].fill == fill.seq) { lent_ready(s); }
+            }
+            spare_events.push_back(fill.done);
+            lent_fills.pop_front();
+        }
+    }
+
+    // A route to expert `expert` of layer `index` that its lent copy serves: a copy still in flight
+    // makes `stream` wait for it. With `count`, a decode call's use.
+    void lent_use(std::size_t index, std::int32_t expert, cudaStream_t stream, bool count) {
+        Layer& layer          = layers[index];
+        const auto s          = static_cast<std::uint32_t>(layer.lent_of[std::size_t(expert)]);
+        LentSlot& slot        = lent_slots[s];
+        if (slot.fill != 0) {
+            for (const LentFill& fill : lent_fills) {
+                if (fill.seq != slot.fill) { continue; }
+                RankBinding bind(device, lent_rank);
+                CUDA_CHECK(cudaStreamWaitEvent(stream, fill.done, 0));
+                break;
+            }
+            lent_ready(s);
+        }
+        ++stats.lent_hits;
+        if (verify) {
+            for (int k = 0; k < 3; ++k) {
+                verify_expert("lent", index, expert, k, layer.mirror[k][std::size_t(expert)], true);
+            }
+        }
+        if (!count) { return; }
+        count_use(static_cast<std::int32_t>(index), expert);
+        const double score = layer.score[std::size_t(expert)];
+        lent_cold[slot.cls].erase({slot.key, s});
+        slot.key = score;
+        lent_cold[slot.cls].insert({score, s});
+        // The entry's key follows: the tier would otherwise take a hot expert for a cold one.
+        if (const std::int32_t held = layer.ram_of[std::size_t(expert)]; held >= 0) {
+            RamSlot& entry = tier.slots[std::size_t(held)];
+            if (tier.cold[entry.cls].erase({entry.score, static_cast<std::uint32_t>(held)}) > 0) {
+                entry.score = score;
+                tier.cold[entry.cls].insert({score, static_cast<std::uint32_t>(held)});
+            }
+        }
+    }
+
+    // Lent slot `s` gives its copy up; a later fill copies into it behind the kernels queued by
+    // then, so those that read the copy finish first.
+    void lent_drop(std::uint32_t s) {
+        LentSlot& slot = lent_slots[s];
+        if (slot.expert < 0) { return; }
+        if (slot.fill != 0) {
+            throw std::logic_error("expert stream: a lent copy still in flight would be dropped");
+        }
+        layers[std::size_t(slot.layer)].lent_of[std::size_t(slot.expert)] = -1;
+        lent_cold[slot.cls].erase({slot.key, s});
+        slot.layer = slot.expert = -1;
+        lent_free[slot.cls].push_back(s);
+    }
+
+    // A prompt pass needs the workspace: work queued on the compute stream from now on runs after
+    // every copy into it, and the copies are forgotten (their entries stay in the RAM tier).
+    void lent_reclaim() {
+        if (!lent_active) { return; }
+        lent_ssd_abandon();
+        RankBinding bind(device, lent_rank);
+        CUDA_CHECK(cudaEventRecord(lent_mark, lent_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(lent_compute, lent_mark, 0));
+        for (LentSlot& slot : lent_slots) {
+            if (slot.expert < 0) { continue; }
+            Layer& layer      = layers[std::size_t(slot.layer)];
+            const auto expert = std::size_t(slot.expert);
+            if (slot.fill != 0) {
+                if (const std::int32_t held = layer.ram_of[expert]; held >= 0) {
+                    RamSlot& entry = tier.slots[std::size_t(held)];
+                    entry.pinned   = false;
+                    tier.cold[entry.cls].insert({entry.score, static_cast<std::uint32_t>(held)});
+                }
+            }
+            layer.lent_of[expert] = -1;
+            slot.layer = slot.expert = -1;
+            slot.fill  = 0;
+        }
+        for (const LentFill& fill : lent_fills) { spare_events.push_back(fill.done); }
+        lent_fills.clear();
+        for (auto& cold : lent_cold) { cold.clear(); }
+        lent_wanted.clear();
+        lent_active = false;
+        if (lent_notify) { lent_notify(false); }
+    }
+
+    void stop_lending() {
+        lent_reclaim();
+        lendable         = false;
+        stats.lent_slots = 0;
     }
 
     // Queues the SSD prefetch's copies on the copy stream once its reads have finished (with
@@ -2283,6 +2868,7 @@ struct ExpertStream::Impl {
         const auto experts = static_cast<std::int32_t>(target.slot_of.size());
         // An earlier prefetch whose layer never ran: its copies go before its slots are reused.
         ssd_finish(true);
+        lent_ssd_abandon(); // the reader threads are the prompt's now
         std::optional<Reserving> reserving_scope(std::in_place, *this, promotion.writes, promotion.seq);
         // A pending slot for `expert` of the next layer, its victim's write-back reserved; -1 when
         // the pool has none to give.
@@ -2346,13 +2932,7 @@ struct ExpertStream::Impl {
                     wanted.push_back({target.score[std::size_t(expert)], expert});
                 }
             }
-            if (!wanted.empty() && !ssd_buffer) {
-                ssd_buffer = std::make_unique<PinnedHostBuffer>(2 * ssd_half_bytes);
-                ssd_reads  = std::make_unique<ReadPool>(kSsdReadThreads, "expert prefetch");
-                for (auto& event : ssd_half_done) {
-                    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-                }
-            }
+            if (!wanted.empty()) { ssd_ensure(); }
             const std::size_t half = ssd_half;
             bool free_half         = !wanted.empty();
             if (free_half) {
@@ -2602,6 +3182,14 @@ struct ExpertStream::Impl {
         // A call that left no CPU products (compute_cpu not called) still starts its copies.
         start_due_promotion();
         ssd_finish(false);
+        if (lent_active) {
+            lent_settle();
+            lent_ssd_step();
+            if (!lent_wanted.empty()) {
+                const auto wanted = std::exchange(lent_wanted, {});
+                lent_fill(wanted, true);
+            }
+        }
         Layer& layer = layers.at(index);
         Pool& pool   = pools.at(layer.pool);
         batch_stream = layer.spec.stream;
@@ -2644,8 +3232,19 @@ struct ExpertStream::Impl {
                 resident.referenced = true;
                 resident.released   = false;
                 if (!wide && !preloading) { count_use(resident); }
+            } else if (layer.lent_of[std::size_t(expert)] >= 0) {
+                ++stats.hits;
+                ++layer_hits[index];
+                lent_use(index, expert, layer.spec.stream, !wide && !preloading);
             } else {
                 missing.push_back(expert);
+            }
+        }
+        if (lent_active && !wide && lent_eligible(index)) {
+            for (const std::int32_t expert : missing) {
+                if (layer.ram_of[std::size_t(expert)] >= 0) {
+                    lent_wanted.push_back({static_cast<std::int32_t>(index), expert});
+                }
             }
         }
         if (cpu && cpu_share > 0.0 && layer.spec.cpu[0].rows > 0 && !missing.empty() &&
@@ -2796,6 +3395,16 @@ void ExpertStream::prepare(std::size_t layer, std::span<const std::int32_t> ids,
     impl_->prepare(layer, ids, release_others, cpu);
     impl_->prefetch_next(layer, ids, cpu);
 }
+
+void ExpertStream::set_lendable(std::size_t rank,
+                                std::span<const std::pair<void*, std::uint64_t>> regions,
+                                std::function<void(bool)> lent) {
+    impl_->set_lendable(rank, regions, std::move(lent));
+}
+
+void ExpertStream::reclaim_workspace() { impl_->lent_reclaim(); }
+
+void ExpertStream::stop_lending() { impl_->stop_lending(); }
 
 bool ExpertStream::cpu_enabled() const noexcept { return impl_->cpu_share > 0.0; }
 

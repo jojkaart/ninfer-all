@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/lent_workspace_error.h"
 #include "core/pinned_memory.h"
 #include "core/wddm_budget.h"
 
@@ -288,6 +289,14 @@ DeviceSpan DeviceArena::alloc_bytes(std::size_t bytes, std::size_t align) {
     }
     const std::size_t end = aligned_offset + bytes;
     if (end > cap_) { throw std::bad_alloc(); }
+    if (active_rank_ == 0 && end > guard_) {
+        const std::function<void()> hit = guard_hit_; // the hook may set a new guard
+        guard_ = static_cast<std::size_t>(-1);
+        guard_hit_ = nullptr;
+        if (hit) { hit(); }
+        throw LentWorkspaceError(
+            "DeviceArena: an allocation reached workspace lent to the expert cache");
+    }
 
     auto* ptr = static_cast<unsigned char*>(base_) + aligned_offset;
     off_      = end;
@@ -318,6 +327,11 @@ std::size_t DeviceArena::capacity() const noexcept { return cap_; }
 std::size_t DeviceArena::peak_used() const noexcept { return peak_; }
 
 void DeviceArena::reset_peak() noexcept { peak_ = off_; }
+
+void DeviceArena::set_guard(std::size_t end, std::function<void()> hit) {
+    guard_     = end;
+    guard_hit_ = std::move(hit);
+}
 
 void DeviceArena::store_active_rank() noexcept {
     if (active_rank_ < ranks_.size()) {

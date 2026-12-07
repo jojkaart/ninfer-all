@@ -4,6 +4,7 @@
 #include "core/tensor.h"
 
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 #include <initializer_list>
 #include <vector>
@@ -61,6 +62,12 @@ public:
     std::size_t capacity() const noexcept;
     std::size_t peak_used() const noexcept;
     void reset_peak() noexcept;
+    // Rank 0's allocations must end at or before `end` (SIZE_MAX: no limit): the expert cache
+    // borrows the workspace past it between prompts, and an allocation there would overwrite the
+    // experts it holds. One that would is refused before anything is written: the guard is
+    // lifted, `hit` runs (it takes the workspace back), and LentWorkspaceError
+    // (core/lent_workspace_error.h) fails the round, which the Engine recovers from.
+    void set_guard(std::size_t end, std::function<void()> hit = {});
 
     // --- pipeline split support -------------------------------------------------------------
     //
@@ -94,6 +101,8 @@ private:
     std::size_t off_  = 0;
     std::size_t peak_ = 0;
     bool owns_        = true;
+    std::size_t guard_ = static_cast<std::size_t>(-1);
+    std::function<void()> guard_hit_;
     // The allocation this arena itself owns (rank 0's), independent of which rank's storage
     // `base_` currently aliases. `activate_rank` only ever swaps `base_`/`cap_`/`off_`/`peak_`, so
     // cleanup must free this instead of `base_` -- otherwise destroying or move-assigning the

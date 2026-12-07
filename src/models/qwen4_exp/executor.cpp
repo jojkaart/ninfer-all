@@ -2399,9 +2399,14 @@ struct Executor::Impl {
 
     // The workspace of `rank`'s calls; without `lent`, of all but what runs while the expert cache
     // has given back what it borrows (lent_workspace): a span's wide expert calls and a streamed
-    // Vision item's window.
-    [[nodiscard]] std::size_t workspace_bytes(std::size_t rank, bool lent = true) const {
-        const std::int32_t t = static_cast<std::int32_t>(options.prefill_chunk);
+    // Vision item's window. `tokens` (default: a prompt chunk) is the widest call's tokens.
+    [[nodiscard]] std::size_t workspace_bytes(std::size_t rank, bool lent = true,
+                                              std::int32_t tokens = 0) const {
+        const std::int32_t t =
+            tokens > 0 ? tokens : static_cast<std::int32_t>(options.prefill_chunk);
+        // A call of `tokens` takes logits of at most that many rows.
+        const auto logit_rows = static_cast<std::int32_t>(
+            tokens > 0 ? std::min<std::uint32_t>(max_logit_rows, std::uint32_t(tokens)) : max_logit_rows);
         const std::uint32_t chunks = lent && rank == 0 ? planned_group_chunks() : 1;
         std::size_t bytes    = ops::hyper_connection_read_workspace_bytes(
             static_cast<std::int32_t>(config.hc_count),
@@ -2444,9 +2449,9 @@ struct Executor::Impl {
                  projection_workspace(mtp->fc_embedding, t),
                  projection_workspace(mtp->fc_hidden,
                                       t * static_cast<std::int32_t>(config.hc_count)),
-                 projection_workspace(mtp->head, static_cast<std::int32_t>(max_logit_rows)),
+                 projection_workspace(mtp->head, logit_rows),
                  mtp->proposal ? projection_workspace(*mtp->proposal,
-                                                      static_cast<std::int32_t>(max_logit_rows))
+                                                      logit_rows)
                                : 0,
                  // A sampled draft step's sampler, beside the step's argmax pair for the prefetch;
                  // with a proposal head, beside its logits spread over the public tokens.
@@ -2542,7 +2547,7 @@ struct Executor::Impl {
             }
         } else if (rank == model.head_rank()) {
             bytes = std::max(bytes,
-                             projection_workspace(head, static_cast<std::int32_t>(max_logit_rows)));
+                             projection_workspace(head, logit_rows));
         }
         if (options.dspine && verify_width > 0 && rank == model.head_rank()) {
             const dspine::Model& spine = *model.dspine();
@@ -7050,6 +7055,8 @@ struct Executor::Impl {
                   std::span<const char> wanted, std::uint32_t logit_rows,
                   const SequenceState* hinted, std::span<const std::int32_t> next,
                   SpanCut cut = {}) {
+        // The span's work uses the whole workspace.
+        if (stream) { stream->reclaim_workspace(); }
         const std::size_t n = chunks.back().at + std::size_t(chunks.back().count);
         if (cut.state != nullptr) {
             if (cut.chunk == 0 || cut.chunk >= chunks.size() ||
@@ -7820,6 +7827,78 @@ struct Executor::Impl {
         warming = false;
     }
 
+    // Disk experts: the part of rank 0's workspace that only prompt passes reach holds copies of
+    // the hottest experts in the RAM tier between prompts (ExpertStream::set_lendable). While it
+    // is lent, an allocation that reaches it throws instead of overwriting them. The part decode
+    // keeps is twice what its widest pass is planned to need, at least 64 MiB more; the peak it
+    // reaches is logged as it grows. NINFER_EXPERT_LEND=0 keeps the whole workspace.
+    void lend_stream_workspace() {
+        if (!stream) { return; }
+        if (misses || device.size() != 1) {
+            std::fprintf(stderr, "[expert-stream] workspace not lent: %s\n",
+                         misses ? "staged misses read it" : "more than one device");
+            return;
+        }
+        if (const char* value = std::getenv("NINFER_EXPERT_LEND");
+            value != nullptr && std::string_view(value) == "0") {
+            return;
+        }
+        const auto decode = static_cast<std::int32_t>(
+            std::max(verify_width * speculative_rows(), options.sequences));
+        const std::size_t need = round_up(workspace_bytes(0, false, decode));
+        const std::size_t from = round_up(std::max(2 * need, need + (std::size_t(64) << 20)));
+        // Debugging: NINFER_EXPERT_LEND_KEEP_MIB moves the guard to that many MiB from the second
+        // lending on (after the startup warm-up), to test what a pass that reaches it does.
+        std::size_t test_guard = 0;
+        if (const char* value = std::getenv("NINFER_EXPERT_LEND_KEEP_MIB"); value != nullptr) {
+            test_guard = round_up(std::size_t(std::max(1, std::atoi(value))) << 20);
+        }
+        DeviceArena& arena     = *ranks[0].workspace;
+        // The span's planes, which only run_span writes, and the arena past what decode keeps.
+        std::vector<std::pair<void*, std::uint64_t>> regions;
+        for (const DeviceBuffer* buffer : {&span_stack, &span_mixed, &span_rows}) {
+            if (buffer->p != nullptr && buffer->bytes > 0) { regions.push_back({buffer->p, buffer->bytes}); }
+        }
+        const bool arena_lent = arena.capacity() > from + (std::size_t(64) << 20);
+        if (arena_lent) {
+            regions.push_back({static_cast<std::byte*>(arena.base()) + from, arena.capacity() - from});
+        }
+        std::uint64_t total = 0;
+        for (const auto& region : regions) { total += region.second; }
+        std::fprintf(stderr,
+                     "[expert-stream] lending %llu MiB between prompts: span planes, and %zu MiB of "
+                     "the %zu MiB workspace (decode passes are planned to need %zu MiB)\n",
+                     static_cast<unsigned long long>(total >> 20),
+                     arena_lent ? (arena.capacity() - from) >> 20 : std::size_t(0),
+                     arena.capacity() >> 20, need >> 20);
+        if (regions.empty()) { return; }
+        stream->set_lendable(0, regions, [this, from, arena_lent, test_guard](bool lent) {
+            DeviceArena& workspace = *ranks[0].workspace;
+            if (lent) {
+                workspace.reset_peak();
+                ++lendings;
+                const std::size_t guard = test_guard > 0 && lendings >= 2 ? test_guard : from;
+                if (arena_lent || guard != from) {
+                    workspace.set_guard(guard, [this] {
+                        std::fprintf(stderr,
+                                     "[expert-stream] warning: a decode pass reached the lent "
+                                     "workspace; lending stops and the request fails\n");
+                        stream->stop_lending();
+                    });
+                }
+                return;
+            }
+            if (workspace.peak_used() > decode_workspace_peak) {
+                decode_workspace_peak = workspace.peak_used();
+                std::fprintf(stderr, "[expert-stream] decode workspace peak %zu MiB\n",
+                             decode_workspace_peak >> 20);
+            }
+            workspace.set_guard(static_cast<std::size_t>(-1));
+        });
+    }
+    std::size_t decode_workspace_peak = 0;
+    std::size_t lendings              = 0;
+
     // Disk experts with --expert-profile: the profile's hottest experts fill the slots and the RAM
     // tier before the first request. A missing file (the first start) leaves them empty.
     void preload_experts() {
@@ -7857,6 +7936,7 @@ struct Executor::Impl {
             memory.ranks[r].expert_cache_bytes += added[r];
             memory.expert_cache_bytes += added[r];
         }
+        lend_stream_workspace();
         if (cache) {
             // The new slots take the next most routed experts of the profile, as construction's
             // did.

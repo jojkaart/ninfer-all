@@ -7,6 +7,7 @@
 #include "core/device_wait.h"
 #include "core/host_pages.h"
 #include "core/file_read_error.h"
+#include "core/lent_workspace_error.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -1311,6 +1312,13 @@ struct Qwen4ExpCore::Impl {
             } catch (const FileReadError&) {
                 // A model file read failed (expert or n-gram table bytes): the round cannot finish,
                 // but the readers kept nothing the failed read would have supplied.
+                try {
+                    recover_from_read_failure(std::current_exception());
+                } catch (...) { fail_engine(std::current_exception()); }
+            } catch (const LentWorkspaceError&) {
+                // A pass reached workspace lent to the disk experts' cache: refused before anything
+                // was written, and the lending has stopped, so the round's requests fail and the
+                // Engine serves on.
                 try {
                     recover_from_read_failure(std::current_exception());
                 } catch (...) { fail_engine(std::current_exception()); }

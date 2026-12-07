@@ -20,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <utility>
@@ -76,6 +77,9 @@ struct ExpertStreamStats {
     std::uint64_t promotions_refused = 0;
     std::uint64_t preloaded = 0; // experts preload() loaded
     std::uint64_t prefetched = 0; // experts copied ahead of a prompt pass's next layer
+    std::uint64_t lent_slots = 0; // slots in the workspace lent between prompts
+    std::uint64_t lent_hits  = 0; // routes those slots served
+    std::uint64_t lent_fills = 0; // experts copied into them
     std::uint64_t prefetched_ssd = 0; // of them, read from the files in the background
     // Experts only in the files that a prefetch left to the next layer: no room in the buffer.
     std::uint64_t prefetch_ssd_skipped = 0;
@@ -152,6 +156,21 @@ public:
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
     // The device memory the pools of `rank` hold.
     [[nodiscard]] std::uint64_t pool_bytes(std::size_t rank) const;
+    // Device memory of `rank` that no decode or verification pass reaches: each region
+    // [base, base + bytes).
+    // Between prompts it holds copies of the hottest experts in the RAM tier, which serve their
+    // routes as resident experts do; each keeps its RAM entry, so taking the workspace back costs
+    // nothing but the copies. `lent(true)` is called when the region starts holding experts and
+    // `lent(false)` when it stops (the caller guards the workspace in between). The first decode
+    // pass after a prompt lends it; a prompt pass (begin_pass) and reclaim_workspace() take it
+    // back. Call once, after grow().
+    void set_lendable(std::size_t rank, std::span<const std::pair<void*, std::uint64_t>> regions,
+                      std::function<void(bool)> lent);
+    // Takes the lent workspace back: work queued on the rank's stream from now on runs after
+    // every copy into it, and no table points into it.
+    void reclaim_workspace();
+    // Takes it back for good.
+    void stop_lending();
 
 private:
     struct Impl;
